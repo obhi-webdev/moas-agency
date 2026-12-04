@@ -15,12 +15,7 @@ try {
   if (th) document.documentElement.dataset.theme = th;
 } catch {}
 const MK = "\u2063";
-const DEF_AUTH = {
-  email: "moasbdofficial@gmail.com",
-  salt: "5dcf44ad4343a53bf943958c5926bd63",
-  hash: "57aa3f2e93095befc29ecc3733c8bae78f81e947eb1ca254728aaa979ca21109",
-  iter: 200000,
-};
+const DEF_AUTH = {};
 let AUTHED = false;
 /* ================= helpers ================= */
 const $ = (s, r = document) => r.querySelector(s),
@@ -238,7 +233,7 @@ const DEF = {
     tagline: "আপনার অনলাইন বিজ্ঞাপনের শুরুটা হোক এখানে",
     address: "38/A R.K Mission Road, Mymensingh",
     phone: "01792226558",
-    email: "moasbdofficial@gmail.com",
+    email: "",
     web: "moasbd.site",
   },
   categories: [
@@ -367,7 +362,14 @@ const S = { cfg: clone(DEF) };
 COLS.forEach((c) => (S[c] = []));
 const ME = {
   uid: null,
-  manager: true,
+  role: "",
+  name: "",
+  username: "",
+  team: "",
+  empId: "",
+  env: false,
+  approver: false,
+  manager: false,
   canWrite: true,
   owner: true,
   mode: "local",
@@ -412,6 +414,7 @@ const expIn = (f, t) =>
 const incIn = (f, t) => S.income.filter((i) => inRange(i.date, f, t));
 const incRecv = (a) => sum(a.filter((i) => i.status !== "due"));
 const meEmp = () => {
+  if (ME.role && ME.role !== "ceo" && ME.empId) return ME.empId;
   try {
     return localStorage.getItem("moas-me-emp") || "";
   } catch {
@@ -485,205 +488,149 @@ function cap(name) {
 }
 
 
-// MOAS MONGODB FRONTEND V1
+// MOAS SERVER STORE V2 (role-aware, duplicate guard)
 const Store = {
-  db: null,
   writing: {},
+  bulk: 0,
 
   async request(url, options = {}) {
-    const response = await fetch(url, {
-      ...options,
-      credentials: "same-origin",
-      headers: {
-        "Content-Type": "application/json",
-        ...(options.headers || {})
-      }
-    });
-
-    if (!response.ok) {
-      const error = new Error(
-        "Server request failed: " + response.status
-      );
-      error.code = String(response.status);
-      throw error;
+    let response;
+    try {
+      response = await fetch(url, {
+        ...options,
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      });
+    } catch (e) {
+      const err = new Error("সার্ভারের সাথে সংযোগ হচ্ছে না");
+      err.code = "network";
+      throw err;
     }
-
-    return response.json();
+    let data = null;
+    try { data = await response.json(); } catch {}
+    if (!response.ok) {
+      const err = new Error((data && data.message) || "Server error " + response.status);
+      err.code = (data && data.error) || String(response.status);
+      err.status = response.status;
+      err.info = data && data.info;
+      if (response.status === 401 && AUTHED && url !== "/api/auth/password") {
+        AUTHED = false;
+        toast("সেশন শেষ — আবার লগইন করুন", "err");
+        setTimeout(() => location.reload(), 1500);
+      }
+      throw err;
+    }
+    return data;
   },
 
   async init() {
-    const session = await fetch("/api/auth/me", {
-      credentials: "same-origin"
-    });
-
-    if (!session.ok) {
+    let me;
+    try {
+      me = await this.request("/api/auth/me");
+    } catch (e) {
       AUTHED = false;
       ME.mode = "local";
-      ME.canWrite = false;
       loaded();
-      setSync();
       render();
+      if (e.code === "network") $("#gErr").textContent = tr("সার্ভারের সাথে সংযোগ হচ্ছে না — ইন্টারনেট দেখুন");
       return;
     }
-
-    AUTHED = true;
-
+    applyUser(me.user);
     const data = await this.request("/api/state");
-
-    for (const col of COLS) {
-      if (!Array.isArray(data[col])) {
-        throw new Error("Missing database module: " + col);
-      }
-    }
-
-    COLS.forEach(col => {
-      S[col] = data[col];
-    });
-
+    COLS.forEach((c) => (S[c] = Array.isArray(data[c]) ? data[c] : []));
     S.cfg = mergeCfg(data.cfg || {});
-
+    AUTHED = true;
     ME.mode = "db";
-    ME.manager = true;
-    ME.owner = true;
-    ME.canWrite = true;
-    ME.uid = "admin";
-
+    $("#gate").classList.remove("on");
+    isLoaded = false;
     loaded();
     setSync();
-    schedule();
+    applyStatic();
     render();
-
-    console.log("[MOAS] MongoDB data loaded");
+    if (ME.role === "ceo") ensureStarterTeam();
   },
 
   async write(path, fn) {
     while (this.writing[path]) {
-      try {
-        await this.writing[path];
-      } catch {}
+      try { await this.writing[path]; } catch {}
     }
-
     const pending = Promise.resolve().then(fn);
     this.writing[path] = pending;
-
-    try {
-      return await pending;
-    } catch (error) {
-      writeErr(error);
-      throw error;
-    } finally {
-      if (this.writing[path] === pending) {
-        delete this.writing[path];
-      }
-    }
+    try { return await pending; }
+    finally { if (this.writing[path] === pending) delete this.writing[path]; }
   },
 
   async save(col, obj, { silent } = {}) {
-    if (!AUTHED || ME.mode !== "db") {
-      throw new Error("Database session not ready");
-    }
-
-    if (!COLS.includes(col)) {
-      throw new Error("Invalid module: " + col);
-    }
-
+    if (!AUTHED) throw new Error("not signed in");
+    if (!COLS.includes(col)) throw new Error("Invalid module: " + col);
     obj = clone(obj);
-
     if (!obj.id) obj.id = newId();
-
-    if (col === "expenses" && !obj.vno) {
-      obj.vno = nextVno();
-    }
-
     obj.updatedAt = Date.now();
-
-    if (!obj.createdAt) {
-      obj.createdAt = Date.now();
-    }
-
-    if (!obj.createdBy) {
-      obj.createdBy = ME.uid;
-    }
-
-    await this.write(col + "/" + obj.id, () =>
-      this.request(
-        "/api/state/" +
-        encodeURIComponent(col) + "/" +
-        encodeURIComponent(obj.id),
-        {
-          method: "PUT",
-          body: JSON.stringify(obj)
+    if (!obj.createdAt) obj.createdAt = Date.now();
+    const quiet = silent || this.bulk > 0;
+    if (quiet) { obj.confirmDup = true; if (obj.vno) obj.keepVno = true; }
+    let res;
+    for (;;) {
+      try {
+        res = await this.write(col + "/" + obj.id, () =>
+          this.request("/api/state/" + encodeURIComponent(col) + "/" + encodeURIComponent(obj.id), { method: "PUT", body: JSON.stringify(obj) }),
+        );
+        break;
+      } catch (e) {
+        if (e.code === "possible_duplicate" && !quiet) {
+          if (await dupDialog(e.info, true)) { obj.confirmDup = true; continue; }
+          e.handled = true;
+          throw e;
         }
-      )
-    );
-
+        if (!quiet) writeErr(e);
+        throw e;
+      }
+    }
+    const doc = (res && res.doc) || obj;
+    delete doc.confirmDup;
+    delete doc.keepVno;
     const arr = S[col];
-    const index = arr.findIndex(x => x.id === obj.id);
-
-    if (index >= 0) arr[index] = obj;
-    else arr.push(obj);
-
+    const i = arr.findIndex((x) => x.id === doc.id);
+    if (i >= 0) arr[i] = doc;
+    else arr.push(doc);
     if (!silent) schedule();
-
-    return obj;
+    return doc;
   },
 
   async del(col, id, { silent } = {}) {
-    if (!AUTHED || ME.mode !== "db") {
-      throw new Error("Database session not ready");
+    if (!COLS.includes(col)) throw new Error("Invalid module");
+    try {
+      await this.write(col + "/" + id, () => this.request("/api/state/" + encodeURIComponent(col) + "/" + encodeURIComponent(id), { method: "DELETE" }));
+    } catch (e) {
+      if (!silent) writeErr(e);
+      throw e;
     }
-
-    if (!COLS.includes(col)) {
-      throw new Error("Invalid module");
-    }
-
-    await this.write(col + "/" + id, () =>
-      this.request(
-        "/api/state/" +
-        encodeURIComponent(col) + "/" +
-        encodeURIComponent(id),
-        { method: "DELETE" }
-      )
-    );
-
-    S[col] = S[col].filter(x => x.id !== id);
-
+    S[col] = S[col].filter((x) => x.id !== id);
     if (!silent) schedule();
   },
 
   async saveCfg(config) {
-    if (!AUTHED || ME.mode !== "db") {
-      throw new Error("Database session not ready");
-    }
-
     const merged = mergeCfg(config);
-
-    await this.write("config/main", () =>
-      this.request("/api/state/config", {
-        method: "PUT",
-        body: JSON.stringify(merged)
-      })
-    );
-
+    try {
+      await this.write("config/main", () => this.request("/api/state/config", { method: "PUT", body: JSON.stringify(merged) }));
+    } catch (e) {
+      writeErr(e);
+      throw e;
+    }
     S.cfg = merged;
     schedule();
-  }
+  },
 };
 
 function writeErr(e) {
   const c = e?.code;
-  if (c === "invalid_argument") {
-    ME.canWrite = false;
-    toast("সেভ হয়নি: আপনার এখানে লেখার অনুমতি নেই, অথবা ডেটা খুব বড়।", "err");
-  } else if (c === "quota_exceeded")
-    toast(
-      "ডেটাবেস পূর্ণ — সেটিংস থেকে ব্যাকআপ নিয়ে পুরনো এন্ট্রি মুছুন।",
-      "err",
-    );
-  else if (c === "revoked")
-    toast("অ্যাক্সেস বাতিল হয়েছে — এই সেশনে আর সেভ হবে না।", "err");
-  else toast("সেভ হয়নি (" + (c || "error") + ") — আবার চেষ্টা করুন।", "err");
+  if (e?.handled) return;
+  if (c === "duplicate") return void dupDialog(e.info, false);
+  if (c === "network") return toast("সার্ভারের সাথে সংযোগ হচ্ছে না — ইন্টারনেট দেখে আবার চেষ্টা করুন", "err");
+  if (c === "unauthorized") return;
+  toast(esc(e?.message || "সেভ হয়নি — আবার চেষ্টা করুন"), "err");
 }
+
 async function pool(items, n, fn, onProg) {
   let i = 0,
     done = 0;
@@ -728,9 +675,9 @@ function setSync() {
   $("#syncTxt").textContent = tr(
     ME.mode === "db" ? "টিমের সাথে লাইভ সিঙ্ক" : "শুধু এই ব্রাউজারে সেভ হচ্ছে",
   );
-  $("#roleTxt").textContent = tr(
-    ME.manager ? "ভূমিকা: ম্যানেজার / অ্যাডমিন" : "ভূমিকা: টিম মেম্বার",
-  );
+  $("#roleTxt").textContent = ME.role
+    ? (ME.name ? ME.name + " — " : "") + tr(ROLE_LABEL[ME.role] || "") + (ME.team && ME.role !== "ceo" ? ", " + teamN(ME.team) : "")
+    : "";
 }
 function toast(msg, type = "", action) {
   const t = document.createElement("div");
@@ -1971,21 +1918,27 @@ const PAGES = [
   { id: "config", n: "সেটিংস", i: "gear" },
 ];
 function nav() {
-  const pend = S.expenses.filter((e) => e.approval === "pending").length;
+  const pend = ME.approver ? S.expenses.filter((e) => e.approval === "pending").length : 0;
   const al = reminderAlerts().length;
   $("#nav").innerHTML = tr(
-    PAGES.map((p) =>
+    curPages().map((p) =>
       p.g
         ? `<div class="nav-g">${p.g}</div>`
         : `<a href="#${p.id}" class="${UI.page === p.id ? "on" : ""}">${I(p.i)}<span>${p.n}</span>${p.id === "approvals" && pend ? `<span class="cnt">${pend}</span>` : ""}${p.id === "reminders" && al ? `<span class="cnt">${al}</span>` : ""}</a>`,
     ).join(""),
   );
   bellUpdate();
-  const bn = [
+  const bn = ME.role === "ceo" ? [
     ["dashboard", "হোম", "home"],
     ["expenses", "খরচ", "receipt"],
     null,
-    ["stock", "স্টক", "stock"],
+    ["approvals", "অনুমোদন", "check"],
+    ["__menu", "মেনু", "menu"],
+  ] : [
+    ["home", "হোম", "home"],
+    ["mine", "তালিকা", "receipt"],
+    null,
+    ME.approver ? ["approvals", "অনুমোদন", "check"] : ["profile", "প্রোফাইল", "user"],
     ["__menu", "মেনু", "menu"],
   ];
   $("#bnav").innerHTML = tr(
@@ -2069,8 +2022,9 @@ function render() {
     gateShow();
     return;
   }
-  const h = (location.hash || "#dashboard").slice(1);
-  UI.page = PAGES.some((p) => p.id === h) ? h : "dashboard";
+  const h = (location.hash || "#").slice(1);
+  const pages = curPages();
+  UI.page = pages.some((p) => p.id === h) ? h : pages.find((p) => p.id).id;
   nav();
   const a = document.activeElement,
     fk = a && a.dataset && a.dataset.f,
@@ -2461,9 +2415,13 @@ function filteredExpenses() {
               " " +
               cat(e.category).name +
               " " +
-              empN(e.submittedBy) +
+              subN(e) +
               " " +
-              e.amount,
+              e.amount +
+              " " +
+              (e.txnId || "") +
+              " " +
+              (e.vno || ""),
           ).includes(q)),
     )
     .sort((a, b) =>
@@ -2505,11 +2463,11 @@ V.expenses = () => {
           (e) => `<tr>
         <td class="ck">${ME.manager ? `<input type="checkbox" data-act="sel" data-id="${e.id}" ${UI.sel.has(e.id) ? "checked" : ""}>` : ""}</td>
         <td class="c-hide num">${fds(e.date)}</td>
-        <td class="c-main"><b>${esc(e.title)}</b><small>${e.vno ? `<span class="num">${esc(e.vno)}</span> ` : ""}${e.vendor ? esc(e.vendor) : ""}${e.receiptId || e.receiptData ? " " + I("clip") : ""}</small></td>
+        <td class="c-main"><b>${esc(e.title)}</b><small>${e.vno ? `<span class="num">${esc(e.vno)}</span> ` : ""}${e.txnId ? `<span class="num">TrxID ${esc(e.txnId)}</span> ` : ""}${e.vendor ? esc(e.vendor) : ""}${e.receiptId || e.receiptData ? " " + I("clip") : ""}</small></td>
         <td class="c-meta">${catChip(e.category)} <span class="muted small" style="margin-left:4px">${fds(e.date)}</span></td>
         <td class="c-hide">${esc(teamN(e.team))}</td>
         <td class="c-hide">${esc(accN(e.account))}</td>
-        <td class="c-hide">${esc(empN(e.submittedBy))}</td>
+        <td class="c-hide">${esc(subN(e))}</td>
         <td class="c-meta">${stChip(e)}</td>
         <td class="amt num">${fmt(e.amount)}</td>
         <td class="acts"><button class="btn sm" data-act="viewExp" data-id="${e.id}">দেখুন</button>${canEditRow(e) ? `<button class="btn ic sm" data-act="editExp" data-id="${e.id}" aria-label="এডিট">${I("edit")}</button>` : ""}<button class="btn ic sm" data-act="memoFromExp" data-id="${e.id}" aria-label="ভাউচার PDF" title="ভাউচার PDF">${I("file")}</button></td>
@@ -2668,10 +2626,10 @@ V.approvals = () => {
       ? pend
           .map(
             (e) => `<div class="list-row" style="align-items:flex-start">
-    <div class="av">${esc((empN(e.submittedBy) || "?").slice(0, 1))}</div>
+    <div class="av">${esc((subN(e) || "?").slice(0, 1))}</div>
     <div style="flex:1;min-width:0"><b style="font-weight:600">${esc(e.title)}</b> <span class="num" style="font-weight:800;margin-left:6px">${fmt(e.amount)}</span>
       <div class="small muted">${fd(e.date)} — ${esc(cat(e.category).name)}, ${esc(teamN(e.team))}, ${esc(accN(e.account))}${e.vendor ? ", " + esc(e.vendor) : ""}</div>
-      <div class="small">জমা দিয়েছেন: <b style="display:inline">${esc(empN(e.submittedBy))}</b>${e.notes ? ` — <span class="muted">${esc(e.notes)}</span>` : ""}</div>
+      <div class="small">জমা দিয়েছেন: <b style="display:inline">${esc(subN(e))}</b>${e.notes ? ` — <span class="muted">${esc(e.notes)}</span>` : ""}</div>
       ${e.receiptId || e.receiptData ? `<div class="rcpt" style="margin-top:6px">${receiptThumb(e)}</div>` : ""}
     </div>
     <div class="row wrap" style="justify-content:flex-end">${ME.manager ? `<button class="btn sm dng" data-act="reject" data-id="${e.id}">বাতিল</button><button class="btn sm pri" data-act="approve" data-id="${e.id}">${I("ok")}অনুমোদন</button>` : '<span class="st wait">অপেক্ষমাণ</span>'}</div>
@@ -2681,7 +2639,7 @@ V.approvals = () => {
       : empty("অপেক্ষমাণ কিছু নেই", "নতুন জমা এলে এখানে দেখা যাবে।")
   }
   </div></div>
-  <div class="card mt"><div class="card-h"><h3>সাম্প্রতিক সিদ্ধান্ত</h3></div><div class="card-b" style="padding-top:6px">${recentDone.length ? recentDone.map((e) => `<div class="list-row"><div style="flex:1;min-width:0"><b style="font-weight:600">${esc(e.title)}</b><div class="small muted">${fd(e.date)} — অনুমোদনকারী: ${esc(empN(e.approvedBy))}${e.rejectReason ? " — কারণ: " + esc(e.rejectReason) : ""}</div></div>${stChip(e)}<b class="num">${fmt(e.amount)}</b></div>`).join("") : '<p class="muted small">এখনো কোনো সিদ্ধান্ত নেই।</p>'}</div></div>`
+  <div class="card mt"><div class="card-h"><h3>সাম্প্রতিক সিদ্ধান্ত</h3></div><div class="card-b" style="padding-top:6px">${recentDone.length ? recentDone.map((e) => `<div class="list-row"><div style="flex:1;min-width:0"><b style="font-weight:600">${esc(e.title)}</b><div class="small muted">${fd(e.date)} — অনুমোদনকারী: ${esc(apprN(e))}${e.rejectReason ? " — কারণ: " + esc(e.rejectReason) : ""}</div></div>${stChip(e)}<b class="num">${fmt(e.amount)}</b></div>`).join("") : '<p class="muted small">এখনো কোনো সিদ্ধান্ত নেই।</p>'}</div></div>`
   );
 };
 function receiptUrl(e) {
@@ -3358,11 +3316,9 @@ V.config = () => {
       `<div class="row wrap" style="gap:16px"><div><div class="small muted" style="margin-bottom:6px">ভাষা</div><div class="seg"><button class="${LANG === "bn" ? "on" : ""}" data-act="setLang" data-v="bn">বাংলা</button><button class="${LANG === "en" ? "on" : ""}" data-act="setLang" data-v="en">English</button></div></div><div><div class="small muted" style="margin-bottom:6px">থিম</div><div class="seg"><button class="${curTheme() === "light" ? "on" : ""}" data-act="setTheme" data-v="light">${I("sun")} দিন</button><button class="${curTheme() === "dark" ? "on" : ""}" data-act="setTheme" data-v="dark">${I("moon")} রাত</button></div></div></div>`,
     ) +
     sec(
-      "লগইন ও নিরাপত্তা",
-      `লগইনের ইমেইল: <b>${esc((S.cfg.auth && S.cfg.auth.email) || DEF_AUTH.email)}</b>. পাসওয়ার্ড বদলালে সব ডিভাইস থেকে আবার লগইন করতে হবে।`,
-      ME.manager
-        ? `<div class="fg"><div class="fl"><label>বর্তমান পাসওয়ার্ড</label><input class="in" type="password" id="pwOld" autocomplete="current-password"></div><div class="fl"><label>নতুন ইমেইল</label><input class="in" type="email" id="pwEmail" value="${esc((S.cfg.auth && S.cfg.auth.email) || DEF_AUTH.email)}"></div><div class="fl"><label>নতুন পাসওয়ার্ড</label><input class="in" type="password" id="pwNew" autocomplete="new-password" placeholder="অন্তত ৮ অক্ষর"></div><div class="fl"><label>আবার নতুন পাসওয়ার্ড</label><input class="in" type="password" id="pwNew2" autocomplete="new-password"></div></div><div class="row wrap mt"><button class="btn pri" data-act="changePw">পাসওয়ার্ড বদলান</button><button class="btn" data-act="logout">এই ডিভাইস থেকে লগ আউট</button></div>`
-        : `<button class="btn" data-act="logout">এই ডিভাইস থেকে লগ আউট</button>`,
+      "আমার লগইন",
+      `ইউজারনেম: <b>@${esc(ME.username)}</b>. টিম আর মেম্বারদের লগইন তৈরি করুন <a href="#access">মেম্বার লগইন</a> পেজ থেকে।`,
+      pwForm(),
     ) +
     sec(
       "প্রতিষ্ঠানের তথ্য",
@@ -3536,64 +3492,6 @@ async function ensureVendor(name) {
 }
 
 /* ================= Expense form ================= */
-function expenseForm(e, prefill) {
-  const isNew = !e;
-  const r = e
-    ? clone(e)
-    : Object.assign(
-        {
-          date: today(),
-          status: "paid",
-          account: S.cfg.accounts[0]?.id,
-          submittedBy: meEmp(),
-          approvedBy: S.cfg.defaultApprover,
-          category: "",
-        },
-        prefill || {},
-      );
-  const pfFile = r._file,
-    pfScan = r._scanned;
-  delete r._file;
-  delete r._scanned;
-  MCTX = { kind: "exp", rec: r, file: null };
-  modal({
-    title: isNew ? "নতুন খরচ" : "খরচ এডিট",
-    body: `<div class="fg">
-    ${F("খরচের তারিখ", "date", inp("date", r.date, 'type="date"'), { req: true })}
-    ${F("টাকা (৳)", "amount", inp("amount", r.amount, 'type="number" min="0" step="any" inputmode="decimal" placeholder="0"'), { req: true, em: "সঠিক টাকার পরিমাণ লিখুন" })}
-    ${F("খরচের বিবরণ", "title", inp("title", r.title, 'placeholder="যেমন: অফিস নাস্তা, ইন্টারনেট বিল"'), { req: true, full: true })}
-    ${F("ক্যাটাগরি", "category", sel("category", opt("", "— বেছে নিন —", r.category) + catOpts(r.category)), { req: true, em: "একটি ক্যাটাগরি বেছে নিন" })}
-    ${F("টিম / ডিপার্টমেন্ট", "team", sel("team", teamOpts(r.team, "— কোনো টিম না —")))}
-    ${F("পেমেন্ট মাধ্যম", "account", sel("account", accOpts(r.account) + opt("__float", "কর্মীর অগ্রিম থেকে (জমাদাতার হাতের টাকা)", r.account), "data-accsel"), { em: "কর্মীর অগ্রিম থেকে খরচ হলে “জমা দিয়েছেন” ঘরে কর্মী বেছে নিন" })}
-    ${F("পেমেন্ট স্ট্যাটাস", "status", sel("status", opt("paid", "পরিশোধিত (Paid)", r.status) + opt("pending", "বকেয়া (Pending)", r.status)))}
-    ${F(
-      "কাকে দেওয়া হয়েছে / ভেন্ডর",
-      "vendor",
-      inp(
-        "vendor",
-        r.vendor,
-        'list="vendorList" placeholder="দোকান বা ব্যক্তির নাম"',
-      ) +
-        `<datalist id="vendorList">${vendorNames()
-          .map((v) => `<option value="${esc(v)}">`)
-          .join("")}</datalist>`,
-    )}
-    ${F("জমা দিয়েছেন", "submittedBy", sel("submittedBy", empOpts(r.submittedBy, "— বেছে নিন —")), { hint: S.employees.length ? "" : "কর্মী যোগ করুন: বেতন ও কর্মী পেজ" })}
-    <div class="fl full"><label>রসিদ / ইনভয়েস</label><div id="rcptBox">${receiptThumb(r) ? `<div class="rcpt">${receiptThumb(r)}<button class="btn sm" data-act="rmReceipt">সরান</button></div>` : `<div class="drop" data-act="pickReceipt">${I("clip")} ছবি বা PDF আপলোড করুন</div>`}</div><input type="file" id="rcptIn" accept="image/*,application/pdf" hidden></div>
-    ${F("নোট / বিস্তারিত", "notes", `<textarea class="in" id="f_notes" name="notes" placeholder="অতিরিক্ত তথ্য">${esc(r.notes || "")}</textarea>`, { full: true })}
-    ${ME.manager ? F("অনুমোদন দিয়েছেন", "approvedBy", sel("approvedBy", empOpts(r.approvedBy, "— নেই —"))) : ""}
-  </div>${!ME.manager && S.cfg.approvalRequired ? `<p class="small muted" style="margin:14px 0 0">${I("clock")} ম্যানেজার অনুমোদন দিলে এই খরচ হিসাবে যোগ হবে।</p>` : ""}`,
-    foot: `${!isNew && (ME.manager || canEditRow(r)) ? `<button class="btn dng" data-act="delExp" data-id="${r.id}" style="margin-right:auto">${I("trash")}মুছুন</button>` : ""}<button class="btn" data-act="closeModal">বাতিল</button><button class="btn pri" id="saveBtn" data-act="saveExp">${isNew ? "খরচ যোগ করুন" : "পরিবর্তন সেভ করুন"}</button>`,
-  });
-  $("#rcptIn").onchange = (ev) => {
-    const f = ev.target.files[0];
-    if (!f) return;
-    if (f.size > 20 * 1024 * 1024)
-      return toast("ফাইল ২০MB এর কম হতে হবে", "err");
-    showReceiptFile(f);
-  };
-  if (pfFile) showReceiptFile(pfFile, !!pfScan);
-}
 function showReceiptFile(f, scanned) {
   MCTX.file = f;
   const url = URL.createObjectURL(f),
@@ -3641,73 +3539,6 @@ async function uploadReceipt(file) {
   if (url.length > 190000) throw new Error("ছবিটি অনেক বড়");
   return { receiptData: url, receiptId: "", receiptType: "image/jpeg" };
 }
-async function saveExp(btn) {
-  if (!need(["date", "title", "amount", "category"])) return;
-  if (fv("account") === "__float" && !fv("submittedBy")) {
-    const fl = $("#f_submittedBy").closest(".fl");
-    fl.classList.add("err");
-    fl.querySelector(".em").textContent = tr(
-      "কর্মীর অগ্রিম থেকে খরচ হলে কর্মী বেছে নিন",
-    );
-    $("#f_submittedBy").focus();
-    return;
-  }
-  const r = MCTX.rec,
-    isNew = !r.id;
-  Object.assign(r, {
-    date: fv("date"),
-    title: fv("title"),
-    amount: Number(fv("amount")),
-    category: fv("category"),
-    team: fv("team"),
-    account: fv("account"),
-    status: fv("status"),
-    vendor: fv("vendor"),
-    submittedBy: fv("submittedBy"),
-    notes: fv("notes"),
-  });
-  if (ME.manager) {
-    r.approvedBy = fv("approvedBy");
-    if (isNew || r.approval !== "rejected") {
-      r.approval = "approved";
-      r.approvedAt = r.approvedAt || Date.now();
-    }
-  } else r.approval = S.cfg.approvalRequired ? "pending" : "approved";
-  busy(btn, true);
-  try {
-    if (MCTX.file) {
-      try {
-        Object.assign(r, await uploadReceipt(MCTX.file));
-      } catch (e) {
-        toast("রসিদ আপলোড হয়নি: " + esc(e.message || e.code || ""), "err");
-      }
-    }
-    if (MCTX.rmReceipt) {
-      r.receiptId = "";
-      r.receiptData = "";
-    }
-    if (isNew) r.source = r.source || "form";
-    const saved = await Store.save("expenses", r);
-    ensureVendor(r.vendor);
-    closeModal();
-    if (isNew) autoAsset(saved);
-    Object.assign(r, { id: saved.id, vno: saved.vno });
-    toast(
-      (isNew
-        ? r.approval === "pending"
-          ? "খরচ জমা হয়েছে — অনুমোদনের অপেক্ষায়"
-          : "খরচ যোগ হয়েছে"
-        : "পরিবর্তন সেভ হয়েছে") + ` (${esc(r.vno || "")})`,
-      "",
-      {
-        label: "ভাউচার PDF",
-        fn: () => expenseMemoPdf(S.expenses.find((x) => x.id === r.id) || r),
-      },
-    );
-  } catch {
-    busy(btn, false);
-  }
-}
 function viewExp(id) {
   const e = S.expenses.find((x) => x.id === id);
   if (!e) return;
@@ -3718,7 +3549,7 @@ function viewExp(id) {
     drawer: true,
     title: "খরচের বিস্তারিত",
     body: `<div class="num" style="font-size:30px;font-weight:800">${fmt(e.amount)}</div><div style="font-size:16px;font-weight:600;margin:2px 0 12px">${esc(e.title)}</div>${stChip(e)}
-    <div style="margin-top:14px">${row("ভাউচার নং", `<b class="num">${esc(e.vno || "—")}</b>`)}${row("তারিখ", fd(e.date))}${row("ক্যাটাগরি", catChip(e.category))}${row("টিম", esc(teamN(e.team)))}${row("পেমেন্ট মাধ্যম", esc(accN(e.account)))}${row("ভেন্ডর / প্রাপক", esc(e.vendor || "—"))}${row("জমা দিয়েছেন", esc(empN(e.submittedBy)))}${row("অনুমোদন দিয়েছেন", esc(empN(e.approvedBy)))}${e.rejectReason ? row("বাতিলের কারণ", esc(e.rejectReason)) : ""}${row("নোট", esc(e.notes || "—"))}${row("উৎস", { ai: "AI সহকারী", form: "ফর্ম", payroll: "পে-রোল", plan: "অগ্রিম পরিকল্পনা", dollar: "ডলার ক্রয়", advance: "অ্যাডভান্স", voucher: "ক্যাশ মেমো" }[e.source] || "ফর্ম")}</div>
+    <div style="margin-top:14px">${row("ভাউচার নং", `<b class="num">${esc(e.vno || "—")}</b>`)}${e.txnId ? row("ট্রানজ্যাকশন আইডি", `<b class="num">${esc(e.txnId)}</b>`) : ""}${e.dollar ? row("ডলার", `<b class="num">${usd(e.dollar.usd)}</b> @ ৳${e.dollar.rate}`) : ""}${e.category === "salary" && e.salaryFor ? row(salTypeN(e.salaryType), esc(empN(e.salaryFor)) + (e.salaryMonth ? " — " + fm(e.salaryMonth) : "")) : ""}${row("টিম", esc(teamN(e.team)))}${e.createdByName ? row("লগইন থেকে জমা", esc(e.createdByName)) : ""}${row("তারিখ", fd(e.date))}${row("ক্যাটাগরি", catChip(e.category))}${row("টিম", esc(teamN(e.team)))}${row("পেমেন্ট মাধ্যম", esc(accN(e.account)))}${row("ভেন্ডর / প্রাপক", esc(e.vendor || "—"))}${row("জমা দিয়েছেন", esc(subN(e)))}${row("অনুমোদন দিয়েছেন", esc(apprN(e)))}${e.rejectReason ? row("বাতিলের কারণ", esc(e.rejectReason)) : ""}${row("নোট", esc(e.notes || "—"))}${row("উৎস", { ai: "AI সহকারী", form: "ফর্ম", payroll: "পে-রোল", plan: "অগ্রিম পরিকল্পনা", dollar: "ডলার ক্রয়", advance: "অ্যাডভান্স", voucher: "ক্যাশ মেমো" }[e.source] || "ফর্ম")}</div>
     ${u ? `<div style="margin-top:16px"><b>রসিদ</b><div style="margin-top:8px">${(e.receiptType || "").includes("pdf") ? `<a class="btn" href="${esc(u)}" target="_blank" rel="noopener">${I("file")}PDF রসিদ খুলুন</a>` : `<a href="${esc(u)}" target="_blank" rel="noopener"><img src="${esc(u)}" alt="রসিদ" style="max-width:100%;border-radius:12px;border:1px solid var(--line)"></a>`}</div></div>` : ""}`,
     foot: `<button class="btn" data-act="memoFromExp" data-id="${e.id}">${I("down")}ভাউচার PDF</button>${canEditRow(e) ? `<button class="btn pri" data-act="editExp" data-id="${e.id}">${I("edit")}এডিট</button>` : ""}`,
   });
@@ -3971,6 +3802,9 @@ function payRow(id) {
         approvedBy: S.cfg.defaultApprover,
         approvedAt: Date.now(),
         source: "payroll",
+        salaryFor: r.employeeId,
+        salaryMonth: r.month,
+        salaryType: "salary",
         payrollId: r.id,
         notes: r.note || "",
       });
@@ -4959,7 +4793,7 @@ function expenseMemoHtml(e) {
   return (
     pdfHead("পেমেন্ট ভাউচার", `ভাউচার নং ${esc(e.vno || "—")}`) +
     `<div class="kp"><div><small>ভাউচার নং</small><b>${esc(e.vno || "—")}</b></div><div><small>তারিখ</small><b>${fd(e.date)}</b></div><div style="background:#FFF3EB;border-color:#FFD2B5"><small>মোট টাকা</small><b style="font-size:20px">${fmt(e.amount)}</b></div></div>
-  <table>${row("প্রাপক / ভেন্ডর", esc(e.vendor || "—"))}${row("খরচের বিবরণ", esc(e.title))}${row("ক্যাটাগরি", esc(cat(e.category).name))}${row("টিম / ডিপার্টমেন্ট", esc(teamN(e.team)))}${row("পেমেন্ট মাধ্যম", esc(accN(e.account)))}${row("পেমেন্ট স্ট্যাটাস", e.status === "paid" ? "পরিশোধিত" : "বকেয়া")}${row("জমা দিয়েছেন", esc(empN(e.submittedBy)))}${row("অনুমোদন দিয়েছেন", esc(empN(e.approvedBy)))}${e.notes ? row("নোট", esc(e.notes)) : ""}</table>
+  <table>${row("প্রাপক / ভেন্ডর", esc(e.vendor || "—"))}${row("খরচের বিবরণ", esc(e.title))}${row("ক্যাটাগরি", esc(cat(e.category).name))}${row("টিম / ডিপার্টমেন্ট", esc(teamN(e.team)))}${row("পেমেন্ট মাধ্যম", esc(accN(e.account)))}${row("পেমেন্ট স্ট্যাটাস", e.status === "paid" ? "পরিশোধিত" : "বকেয়া")}${row("জমা দিয়েছেন", esc(subN(e)))}${row("অনুমোদন দিয়েছেন", esc(apprN(e)))}${e.notes ? row("নোট", esc(e.notes)) : ""}</table>
   ${e.status === "paid" ? '<div style="text-align:right"><span class="stamp">PAID</span></div>' : ""}
   <div class="sig"><div>প্রস্তুতকারী</div><div>অনুমোদনকারী</div><div>প্রাপকের স্বাক্ষর</div></div><div class="foot">${esc(S.cfg.company.name)} — ${esc(S.cfg.company.tagline)}</div>`
   );
@@ -7119,6 +6953,11 @@ async function qaSave(btn, more) {
   }
   if (!ME.canWrite)
     return toast("আপনার এখানে এন্ট্রি যোগ করার অনুমতি নেই", "err");
+  if (st.cat === "dollar" || st.cat === "salary") {
+    const pre = { amount: amt, title: unmk($("#qaTitle").value).trim(), category: st.cat, account: st.acc, date: st.date };
+    closeModal();
+    return expenseForm(null, pre);
+  }
   if (st.acc === "__float" && !emp(meEmp()))
     return toast(
       "কর্মীর অগ্রিম ব্যবহার করতে সেটিংসে নিজের নাম সেট করুন",
@@ -7400,7 +7239,7 @@ function reportHtml(from, to, label, list) {
     (list
       ? ""
       : `<h4>ক্যাটাগরি অনুযায়ী</h4>${t(d.byCat, "ক্যাটাগরি")}<h4>টিম অনুযায়ী</h4>${t(d.byTeam, "টিম")}<h4>কর্মী অনুযায়ী</h4>${t(d.byEmp, "কর্মী")}<h4>অ্যাকাউন্ট অনুযায়ী</h4>${t(d.byAcc, "অ্যাকাউন্ট")}`) +
-    `<h4>খরচের বিস্তারিত</h4>${d.ex.length ? `<table><tr><th>তারিখ</th><th>ভাউচার</th><th>বিবরণ</th><th>ক্যাটাগরি</th><th>টিম</th><th>মাধ্যম</th><th>জমাদাতা</th><th class="r">টাকা</th></tr>${d.ex.map((e) => `<tr><td>${fds(e.date)}</td><td>${esc(e.vno || "")}</td><td>${esc(e.title)}${e.vendor ? `<br><span style="color:#6B7488">${esc(e.vendor)}</span>` : ""}</td><td>${esc(cat(e.category).name)}</td><td>${esc(teamN(e.team))}</td><td>${esc(accN(e.account))}</td><td>${esc(empN(e.submittedBy))}</td><td class="r">${fmt(e.amount)}</td></tr>`).join("")}<tr class="tot"><td colspan="7">মোট</td><td class="r">${fmt(d.te)}</td></tr></table>` : "<p>এই সময়ে কোনো খরচ নেই।</p>"}` +
+    `<h4>খরচের বিস্তারিত</h4>${d.ex.length ? `<table><tr><th>তারিখ</th><th>ভাউচার</th><th>বিবরণ</th><th>ক্যাটাগরি</th><th>টিম</th><th>মাধ্যম</th><th>জমাদাতা</th><th class="r">টাকা</th></tr>${d.ex.map((e) => `<tr><td>${fds(e.date)}</td><td>${esc(e.vno || "")}</td><td>${esc(e.title)}${e.vendor ? `<br><span style="color:#6B7488">${esc(e.vendor)}</span>` : ""}</td><td>${esc(cat(e.category).name)}</td><td>${esc(teamN(e.team))}</td><td>${esc(accN(e.account))}</td><td>${esc(subN(e))}</td><td class="r">${fmt(e.amount)}</td></tr>`).join("")}<tr class="tot"><td colspan="7">মোট</td><td class="r">${fmt(d.te)}</td></tr></table>` : "<p>এই সময়ে কোনো খরচ নেই।</p>"}` +
     `<div class="sig pb"><div>প্রস্তুতকারী</div><div>হিসাব বিভাগ</div><div>অনুমোদনকারী</div></div><div class="foot">${esc(S.cfg.company.name)} Expense Manager থেকে তৈরি</div>`
   );
 }
@@ -7475,8 +7314,8 @@ const expRows = (list) =>
             ? "বকেয়া"
             : "পরিশোধিত",
     ভেন্ডর: e.vendor || "",
-    "জমা দিয়েছেন": empN(e.submittedBy),
-    অনুমোদনকারী: empN(e.approvedBy),
+    "জমা দিয়েছেন": subN(e),
+    অনুমোদনকারী: apprN(e),
     নোট: e.notes || "",
   }));
 const incRows = (list) =>
@@ -8706,6 +8545,548 @@ const ACT = {
   },
 };
 
+
+/* ================= v4: team logins, portal, duplicate guard ================= */
+const ROLE_LABEL = { ceo: "CEO / অ্যাডমিন", approver: "অনুমোদনকারী (Accounts)", member: "টিম মেম্বার" };
+const subN = (e) => emp(e.submittedBy)?.name || e.createdByName || "—";
+const apprN = (e) => emp(e.approvedBy)?.name || e.approvedByName || "—";
+const txnKey = (s) => String(s || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+const SAL_TYPES = [["salary", "বেতন"], ["bonus", "বোনাস"], ["incentive", "ইনসেনটিভ"], ["advance", "অ্যাডভান্স"]];
+const salTypeN = (t) => (SAL_TYPES.find((x) => x[0] === t) || SAL_TYPES[0])[1];
+const needsTxn = (category, account) => category === "dollar" || (acc(account)?.type !== "cash" && account !== "__float");
+
+function applyUser(u) {
+  ME.uid = u.id;
+  ME.role = u.role;
+  ME.name = u.name || "";
+  ME.username = u.username || "";
+  ME.team = u.team || "";
+  ME.empId = u.employeeId || "";
+  ME.env = !!u.env;
+  ME.manager = u.role === "ceo";
+  ME.owner = ME.manager;
+  ME.approver = u.role === "ceo" || u.role === "approver";
+  ME.canWrite = true;
+  document.body.dataset.role = u.role;
+}
+
+async function ensureStarterTeam() {
+  if (S.cfg.starterAdded || S.cfg.teams.some((t) => /starter/i.test(t.name))) return;
+  try {
+    await Store.saveCfg({ ...S.cfg, teams: [...S.cfg.teams, { id: "starter", name: "Starter" }], starterAdded: true });
+  } catch {}
+}
+
+/* ---------- duplicate dialog (layered above any open form) ---------- */
+function dupDialog(info, soft) {
+  return new Promise((resolve) => {
+    const m = (info && info.match) || {};
+    const kind = info && info.kind;
+    const title = soft ? "একই রকম খরচ আগেই আছে" : kind === "salary" ? "এই বেতন আগেই তোলা হয়েছে" : "এই ট্রানজ্যাকশন আগেই জমা হয়েছে";
+    const text = soft
+      ? "একই দিনে একই টাকার একই রকম খরচ আগেই জমা আছে। এটা যদি আলাদা খরচ হয়, তবেই জমা দিন।"
+      : kind === "salary"
+        ? "একই কর্মীর একই মাসের বেতন দুবার তোলা যাবে না। ভিন্ন পেমেন্ট হলে ধরন (বোনাস / ইনসেনটিভ) ঠিক করে দিন।"
+        : "একই ট্রানজ্যাকশন আইডি দিয়ে দুবার খরচ তোলা যাবে না। এটা ভিন্ন খরচ হলে সঠিক ট্রানজ্যাকশন আইডি দিয়ে নতুন এন্ট্রি দিন।";
+    const root = $("#dupRoot");
+    root.innerHTML = tr(`<div class="ov dup-ov"><div class="md dup-md" role="alertdialog" aria-modal="true">
+      <div class="dup-head ${soft ? "soft" : ""}">${I("alert")}<div><h2>${title}</h2><p>${text}</p></div></div>
+      <div class="dup-card">
+        <div class="row between"><b>${esc(m.title || "—")}</b><b class="num">${fmt(m.amount)}</b></div>
+        <div class="dup-grid">
+          <span>জমা দিয়েছেন</span><b>${esc(m.by || "—")}</b>
+          <span>টিম</span><b>${esc(m.team || "—")}</b>
+          <span>তারিখ</span><b>${fd(m.date)}</b>
+          <span>ভাউচার নং</span><b class="num">${esc(m.vno || "—")}</b>
+          ${m.txnId ? `<span>ট্রানজ্যাকশন আইডি</span><b class="num">${esc(m.txnId)}</b>` : ""}
+          <span>অবস্থা</span><b>${m.approval === "pending" ? "অনুমোদন বাকি" : "অনুমোদিত"}</b>
+        </div>
+      </div>
+      <div class="md-f">${soft ? `<button class="btn" id="dupNo">বাতিল</button><button class="btn pri" id="dupYes">এটা আলাদা খরচ — তবুও জমা দিন</button>` : `<button class="btn pri" id="dupNo">ঠিক আছে</button>`}</div>
+    </div></div>`);
+    const done = (v) => { root.innerHTML = ""; resolve(v); };
+    $("#dupNo").onclick = () => done(false);
+    if (soft) $("#dupYes").onclick = () => done(true);
+    $("#dupNo").focus();
+  });
+}
+
+/* ---------- expense form (all roles) ---------- */
+function expenseForm(e, prefill) {
+  const isNew = !e;
+  const portal = ME.role !== "ceo";
+  const r = e
+    ? clone(e)
+    : Object.assign(
+        { date: today(), status: "paid", account: S.cfg.accounts[0]?.id, submittedBy: meEmp(), approvedBy: S.cfg.defaultApprover, category: "", team: portal ? ME.team : "" },
+        prefill || {},
+      );
+  if (portal) r.team = ME.team;
+  const pfFile = r._file, pfScan = r._scanned;
+  delete r._file;
+  delete r._scanned;
+  MCTX = { kind: "exp", rec: r, file: null };
+  const teamEmps = S.employees.filter((x) => x.team === ME.team && x.active !== false);
+  const submitter = portal
+    ? ME.empId
+      ? F("জমা দিয়েছেন", "submittedBy", sel("submittedBy", opt(ME.empId, empN(ME.empId) !== "—" ? empN(ME.empId) : ME.name, ME.empId), "disabled"))
+      : F("কে খরচ করেছেন", "submittedBy", sel("submittedBy", opt("", "— বেছে নিন —", r.submittedBy) + teamEmps.map((x) => opt(x.id, x.name, r.submittedBy)).join("")), { req: teamEmps.length > 0, em: "কে খরচ করেছেন সেটা বেছে নিন" })
+    : F("জমা দিয়েছেন", "submittedBy", sel("submittedBy", empOpts(r.submittedBy, "— বেছে নিন —")), { hint: S.employees.length ? "" : "কর্মী যোগ করুন: বেতন ও কর্মী পেজ" });
+  const usd = r.dollar?.usd || "", rate = r.dollar?.rate || "";
+  modal({
+    title: isNew ? (portal ? "নতুন খরচ জমা দিন" : "নতুন খরচ") : "খরচ এডিট",
+    body: `<div class="fg">
+    <div class="fsec full">${I("receipt")} খরচের তথ্য</div>
+    ${F("খরচের তারিখ", "date", inp("date", r.date, 'type="date"'), { req: true })}
+    ${F("টাকা (৳)", "amount", inp("amount", r.amount, 'type="number" min="0" step="any" inputmode="decimal" placeholder="0"'), { req: true, em: "সঠিক টাকার পরিমাণ লিখুন" })}
+    ${F("খরচের বিবরণ", "title", inp("title", r.title, 'placeholder="যেমন: Shopperty থেকে ডলার, অফিস নাস্তা, ইন্টারনেট বিল"'), { req: true, full: true })}
+    ${F("ক্যাটাগরি", "category", sel("category", opt("", "— বেছে নিন —", r.category) + catOpts(r.category), "data-xupd"), { req: true, em: "একটি ক্যাটাগরি বেছে নিন" })}
+    ${portal ? `<div class="fl"><label>টিম</label><div class="in ro">${esc(teamN(ME.team))}</div></div>` : F("টিম / ডিপার্টমেন্ট", "team", sel("team", teamOpts(r.team, "— কোনো টিম না —")))}
+    <div class="full fg sub-fg" id="dolBox">
+      ${F("কত ডলার ($)", "usd", inp("usd", usd, 'type="number" min="0" step="any" inputmode="decimal" placeholder="যেমন: 150" data-dcalc'), { em: "কত ডলার কেনা হয়েছে লিখুন" })}
+      ${F("রেট (৳ প্রতি $)", "rate", inp("rate", rate, 'type="number" min="0" step="any" inputmode="decimal" placeholder="যেমন: 135" data-dcalc'), { hint: "ডলার × রেট = টাকার ঘরে নিজে বসবে" })}
+    </div>
+    <div class="full fg sub-fg" id="salBox">
+      ${F("কার বেতন / পেমেন্ট", "salaryFor", sel("salaryFor", opt("", "— কর্মী বেছে নিন —", r.salaryFor) + S.employees.filter((x) => x.active !== false || x.id === r.salaryFor).sort((a, b) => a.name.localeCompare(b.name)).map((x) => opt(x.id, x.name + (x.team ? " — " + teamN(x.team) : ""), r.salaryFor)).join("")), { req: true, em: "কার বেতন সেটা বেছে নিন" })}
+      ${F("কোন মাসের", "salaryMonth", inp("salaryMonth", r.salaryMonth || addMonths(monthNow(), -1), 'type="month"'), { req: true, em: "মাস বেছে নিন" })}
+      ${F("ধরন", "salaryType", sel("salaryType", SAL_TYPES.map(([v, l]) => opt(v, l, r.salaryType || "salary")).join("")), { hint: "একই কর্মীর একই মাসের একই ধরনের পেমেন্ট দুবার তোলা যাবে না" })}
+    </div>
+    <div class="fsec full">${I("wallet")} পেমেন্ট</div>
+    ${F("পেমেন্ট মাধ্যম", "account", sel("account", accOpts(r.account) + opt("__float", "কর্মীর অগ্রিম থেকে (জমাদাতার হাতের টাকা)", r.account), "data-xupd"), { em: "কর্মীর অগ্রিম থেকে খরচ হলে “জমা দিয়েছেন” ঘরে কর্মী বেছে নিন" })}
+    <div class="fl" id="txnFl"><label for="f_txnId">ট্রানজ্যাকশন আইডি / রেফারেন্স <span class="rq" id="txnReq">*</span></label>${inp("txnId", r.txnId, 'autocomplete="off" placeholder="যেমন: বিকাশ TrxID, ব্যাংক রেফ, ডলার অর্ডার আইডি"')}<div class="hint" id="txnHint"></div><div class="em">ট্রানজ্যাকশন আইডি দিন</div></div>
+    ${F("পেমেন্ট স্ট্যাটাস", "status", sel("status", opt("paid", "পরিশোধিত (Paid)", r.status) + opt("pending", "বকেয়া (Pending)", r.status)))}
+    ${F("কাকে দেওয়া হয়েছে / ভেন্ডর", "vendor", inp("vendor", r.vendor, 'list="vendorList" placeholder="দোকান, ডলার ভেন্ডর বা ব্যক্তির নাম"') + `<datalist id="vendorList">${vendorNames().map((v) => `<option value="${esc(v)}">`).join("")}</datalist>`)}
+    <div class="fsec full">${I("user")} কে ও প্রমাণ</div>
+    ${submitter}
+    ${ME.manager ? F("অনুমোদন দিয়েছেন", "approvedBy", sel("approvedBy", empOpts(r.approvedBy, "— নেই —"))) : `<div class="fl"><label>অনুমোদন</label><div class="in ro">${isNew ? "জমা দেওয়ার পর অনুমোদনের অপেক্ষায় থাকবে" : stChip(r)}</div></div>`}
+    <div class="fl full"><label>রসিদ / ইনভয়েস / স্ক্রিনশট</label><div id="rcptBox">${receiptThumb(r) ? `<div class="rcpt">${receiptThumb(r)}<button class="btn sm" data-act="rmReceipt">সরান</button></div>` : `<div class="drop" data-act="pickReceipt">${I("clip")} ছবি আপলোড করুন (রসিদ বা পেমেন্টের স্ক্রিনশট)</div>`}</div><input type="file" id="rcptIn" accept="image/*" hidden></div>
+    ${F("নোট / বিস্তারিত", "notes", `<textarea class="in" id="f_notes" name="notes" placeholder="অতিরিক্ত তথ্য">${esc(r.notes || "")}</textarea>`, { full: true })}
+  </div>${r.approval === "rejected" && r.rejectReason ? `<p class="small up" style="margin:14px 0 0">বাতিলের কারণ: ${esc(r.rejectReason)} — ঠিক করে আবার জমা দিন।</p>` : ""}`,
+    foot: `${!isNew && canEditRow(r) ? `<button class="btn dng" data-act="delExp" data-id="${r.id}" style="margin-right:auto">${I("trash")}মুছুন</button>` : ""}<button class="btn" data-act="closeModal">বাতিল</button><button class="btn pri" id="saveBtn" data-act="saveExp">${isNew ? (portal ? "জমা দিন" : "খরচ যোগ করুন") : portal ? "আবার জমা দিন" : "পরিবর্তন সেভ করুন"}</button>`,
+  });
+  const upd = () => {
+    const c = fv("category"), a = fv("account");
+    $("#dolBox").style.display = c === "dollar" ? "" : "none";
+    $("#salBox").style.display = c === "salary" ? "" : "none";
+    const need = needsTxn(c, a);
+    const strict = portal && isNew;
+    $("#txnReq").style.display = need && strict ? "" : "none";
+    $("#txnHint").textContent = tr(need ? (strict ? "বাধ্যতামূলক — একই আইডি দিয়ে দুবার জমা দেওয়া যাবে না" : "দিলে একই খরচ দুবার তোলা আটকানো যাবে") : "নগদ খরচে ঐচ্ছিক");
+  };
+  $$("#modalRoot [data-xupd]").forEach((el) => (el.onchange = upd));
+  $$("#modalRoot [data-dcalc]").forEach((el) => (el.oninput = () => {
+    const u = Number(fv("usd")), rt = Number(fv("rate"));
+    if (u > 0 && rt > 0) $("#f_amount").value = Math.round(u * rt * 100) / 100;
+  }));
+  upd();
+  $("#rcptIn").onchange = (ev) => {
+    const f = ev.target.files[0];
+    if (!f) return;
+    if (f.size > 20 * 1024 * 1024) return toast("ফাইল ২০MB এর কম হতে হবে", "err");
+    showReceiptFile(f);
+  };
+  if (pfFile) showReceiptFile(pfFile, !!pfScan);
+}
+
+async function saveExp(btn) {
+  if (!need(["date", "title", "amount", "category"])) return;
+  const portal = ME.role !== "ceo", r = MCTX.rec, isNew = !r.id;
+  const c = fv("category"), a = fv("account");
+  const fail = (name, msg) => {
+    const el = $(`#modalRoot [name="${name}"]`), fl = el && el.closest(".fl");
+    if (fl) { fl.classList.add("err"); const em = fl.querySelector(".em"); if (em) em.textContent = tr(msg); }
+    el && el.focus();
+  };
+  $$("#modalRoot .fl.err").forEach((x) => x.classList.remove("err"));
+  if (c === "dollar" && isNew && !(Number(fv("usd")) > 0) && portal) return fail("usd", "কত ডলার কেনা হয়েছে লিখুন");
+  if (c === "salary" && isNew && !fv("salaryFor")) return fail("salaryFor", "কার বেতন সেটা বেছে নিন");
+  if (c === "salary" && isNew && !fv("salaryMonth")) return fail("salaryMonth", "কোন মাসের বেতন সেটা দিন");
+  if (portal && isNew && needsTxn(c, a) && txnKey(fv("txnId")).length < 3) return fail("txnId", "ব্যাংক, বিকাশ, নগদ বা ডলার খরচে ট্রানজ্যাকশন আইডি দিন");
+  if (a === "__float" && !fv("submittedBy")) return fail("submittedBy", "কর্মীর অগ্রিম থেকে খরচ হলে কর্মী বেছে নিন");
+  if (portal && !ME.empId && !fv("submittedBy") && S.employees.some((x) => x.team === ME.team && x.active !== false)) return fail("submittedBy", "কে খরচ করেছেন সেটা বেছে নিন");
+  Object.assign(r, {
+    date: fv("date"), title: fv("title"), amount: Number(fv("amount")), category: c,
+    team: portal ? ME.team : fv("team"), account: a, status: fv("status"), vendor: fv("vendor"),
+    submittedBy: fv("submittedBy"), notes: fv("notes"), txnId: fv("txnId"),
+  });
+  if (c === "salary") { r.salaryFor = fv("salaryFor"); r.salaryMonth = fv("salaryMonth"); r.salaryType = fv("salaryType") || "salary"; }
+  else { delete r.salaryFor; delete r.salaryMonth; delete r.salaryType; }
+  if (c === "dollar" && Number(fv("usd")) > 0) { const u = Number(fv("usd")); r.dollar = { usd: u, rate: Number(fv("rate")) || Math.round((r.amount / u) * 100) / 100 }; }
+  else if (c !== "dollar") delete r.dollar;
+  if (ME.manager) {
+    r.approvedBy = fv("approvedBy");
+    if (isNew || r.approval !== "rejected") { r.approval = "approved"; r.approvedAt = r.approvedAt || Date.now(); }
+  } else r.approval = "pending";
+  busy(btn, true);
+  try {
+    if (MCTX.file) {
+      try { Object.assign(r, await uploadReceipt(MCTX.file)); }
+      catch (e) { toast("রসিদ আপলোড হয়নি: " + esc(e.message || e.code || ""), "err"); }
+    }
+    if (MCTX.rmReceipt) { r.receiptId = ""; r.receiptData = ""; }
+    if (isNew) r.source = r.source || "form";
+    const saved = await Store.save("expenses", r);
+    ensureVendor(r.vendor);
+    closeModal();
+    if (isNew && ME.manager) autoAsset(saved);
+    toast(
+      (isNew ? (saved.approval === "pending" ? "খরচ জমা হয়েছে — অনুমোদনের অপেক্ষায়" : "খরচ যোগ হয়েছে") : portal ? "আবার জমা হয়েছে — অনুমোদনের অপেক্ষায়" : "পরিবর্তন সেভ হয়েছে") + ` (${esc(saved.vno || "")})`,
+      "",
+      ME.manager ? { label: "ভাউচার PDF", fn: () => expenseMemoPdf(S.expenses.find((x) => x.id === saved.id) || saved) } : undefined,
+    );
+  } catch {
+    busy(btn, false);
+  }
+}
+
+/* ---------- auth ---------- */
+async function logout() {
+  try { await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }); } catch {}
+  try { localStorage.removeItem("moas-auth"); sessionStorage.removeItem("moas-auth"); } catch {}
+  location.hash = "";
+  location.reload();
+}
+async function gateTry() {
+  const err = $("#gErr"), btn = $("#gGo");
+  if (Date.now() < gateLockUntil) { err.textContent = tr("অনেকবার ভুল হয়েছে — কিছুক্ষণ পর আবার চেষ্টা করুন"); return; }
+  const username = $("#gEmail").value.trim().toLowerCase(), password = $("#gPass").value;
+  if (!username || !password) { err.textContent = tr("ইউজারনেম ও পাসওয়ার্ড দুটোই লিখুন"); return; }
+  btn.disabled = true;
+  btn.textContent = tr("যাচাই হচ্ছে…");
+  err.textContent = "";
+  try {
+    const res = await fetch("/api/auth/login", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username, password, remember: $("#gRemember").checked }) });
+    let data = null;
+    try { data = await res.json(); } catch {}
+    if (!res.ok) {
+      gateFails++;
+      if (gateFails >= 5) { gateLockUntil = Date.now() + 30000; gateFails = 0; }
+      err.textContent = tr(res.status === 401 ? "ইউজারনেম বা পাসওয়ার্ড সঠিক নয়" : (data && data.message) || "লগইন হয়নি — আবার চেষ্টা করুন");
+      $("#gPass").select();
+      return;
+    }
+    gateFails = 0;
+    $("#gPass").value = "";
+    location.hash = "";
+    await Store.init();
+    setTimeout(remDailyNotice, 1500);
+  } catch (e) {
+    console.error(e);
+    err.textContent = tr("সার্ভারের সাথে সংযোগ হচ্ছে না — ইন্টারনেট দেখুন");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = tr("লগইন");
+  }
+}
+async function changePw() {
+  const o = $("#pwOld")?.value || "", n = $("#pwNew")?.value || "", n2 = $("#pwNew2")?.value || "";
+  if (!o) return toast("বর্তমান পাসওয়ার্ড লিখুন", "err");
+  if (n.length < 6) return toast("নতুন পাসওয়ার্ড অন্তত ৬ অক্ষরের হতে হবে", "err");
+  if (n !== n2) return toast("দুটি নতুন পাসওয়ার্ড মেলেনি", "err");
+  try {
+    await Store.request("/api/auth/password", { method: "POST", body: JSON.stringify({ current: o, next: n }) });
+    ["pwOld", "pwNew", "pwNew2"].forEach((id) => $("#" + id) && ($("#" + id).value = ""));
+    toast("পাসওয়ার্ড বদলানো হয়েছে");
+  } catch (e) {
+    toast(esc(e.message || "পাসওয়ার্ড বদলানো যায়নি"), "err");
+  }
+}
+const pwForm = () =>
+  ME.env
+    ? `<p class="small muted" style="margin:0">CEO লগইন সার্ভারের সেটিং (CEO_USERNAME / CEO_PASSWORD) থেকে আসে — পাসওয়ার্ড বদলাতে হোস্টিং-এর Environment Variables-এ CEO_PASSWORD বদলান।</p>`
+    : `<div class="fg"><div class="fl"><label>বর্তমান পাসওয়ার্ড</label><input class="in" type="password" id="pwOld" autocomplete="current-password"></div><div class="fl"></div><div class="fl"><label>নতুন পাসওয়ার্ড</label><input class="in" type="password" id="pwNew" autocomplete="new-password" placeholder="অন্তত ৬ অক্ষর"></div><div class="fl"><label>আবার নতুন পাসওয়ার্ড</label><input class="in" type="password" id="pwNew2" autocomplete="new-password"></div></div><div class="row mt"><button class="btn pri" data-act="changePw">পাসওয়ার্ড বদলান</button></div>`;
+
+/* ---------- portal pages ---------- */
+const PORTAL_PAGES = [
+  { g: "আমার প্যানেল" },
+  { id: "home", n: "হোম", i: "home" },
+  { id: "mine", n: "খরচের তালিকা", i: "receipt" },
+  { id: "approvals", n: "অনুমোদন", i: "check", approver: true },
+  { id: "profile", n: "প্রোফাইল", i: "user" },
+];
+PAGES.splice(PAGES.findIndex((p) => p.id === "config"), 0, { id: "access", n: "মেম্বার লগইন", i: "users" });
+const curPages = () => (ME.role === "ceo" ? PAGES : PORTAL_PAGES.filter((p) => !p.approver || ME.approver));
+UI.pm = { scope: "me", month: monthNow(), status: "" };
+UI.apTeam = "";
+
+const mineList = () => S.expenses.filter((e) => e.createdBy === ME.uid || (ME.empId && e.submittedBy === ME.empId));
+const portalRow = (e, showWho) => `<tr>
+  <td class="c-hide num">${fds(e.date)}</td>
+  <td class="c-main"><b>${esc(e.title)}</b><small><span class="num">${esc(e.vno || "")}</span>${e.txnId ? ` · TrxID <span class="num">${esc(e.txnId)}</span>` : ""}</small></td>
+  <td class="c-meta">${catChip(e.category)} <span class="muted small">${fds(e.date)}</span>${showWho ? ` <span class="muted small">— ${esc(subN(e))}</span>` : ""}</td>
+  <td class="c-hide">${esc(accN(e.account))}</td>
+  <td class="c-meta">${stChip(e)}${e.approval === "rejected" && e.rejectReason ? ` <span class="small up">${esc(e.rejectReason)}</span>` : ""}</td>
+  <td class="amt num">${fmt(e.amount)}</td>
+  <td class="acts"><button class="btn sm" data-act="viewExp" data-id="${e.id}">দেখুন</button>${canEditRow(e) && e.createdBy === ME.uid && e.approval !== "approved" ? `<button class="btn ic sm" data-act="editExp" data-id="${e.id}" aria-label="এডিট">${I("edit")}</button>` : ""}</td>
+</tr>`;
+
+V.home = () => {
+  const { from, to } = monthRange(monthNow());
+  const inM = (e) => inRange(e.date, from, to) && e.approval !== "rejected";
+  const mine = mineList();
+  const mm = mine.filter(inM);
+  const ok = mm.filter((e) => e.approval !== "pending"), pend = mine.filter((e) => e.approval === "pending");
+  const rej = mine.filter((e) => e.approval === "rejected" && inRange(e.date, from, to));
+  const teamM = S.expenses.filter((e) => e.team === ME.team && inM(e));
+  const byWho = Object.entries(groupBy(teamM, (e) => subN(e))).map(([k, a]) => [k, sum(a), sum(a.filter((x) => x.approval === "pending"))]).sort((a, b) => b[1] - a[1]);
+  const allPend = S.expenses.filter((e) => e.approval === "pending");
+  const recent = [...mine].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).slice(0, 8);
+  return `<div class="hero-card">
+      <div><div class="hero-hi">${greet()}, ${esc(ME.name.split(" ")[0] || ME.name)}</div><div class="hero-sub"><span class="chip">${esc(teamN(ME.team))}</span><span class="chip">${ROLE_LABEL[ME.role]}</span><span>${fd(today())}</span></div></div>
+      <button class="btn pri hero-cta" data-act="newExpense">${I("plus")}নতুন খরচ জমা দিন</button>
+    </div>
+    <div class="grid g4 mt">
+      <div class="card kpi"><div class="l">${I("receipt")}আমার জমা — ${fm(monthNow())}</div><div class="v num">${fmt(sum(mm))}</div><div class="s">${mm.length}টি এন্ট্রি</div></div>
+      <div class="card kpi"><div class="l">${I("check")}অনুমোদিত</div><div class="v num" style="color:var(--green)">${fmt(sum(ok))}</div><div class="s">${ok.length}টি</div></div>
+      <div class="card kpi"><div class="l">${I("clock")}অনুমোদনের অপেক্ষায়</div><div class="v num" style="color:var(--blue)">${fmt(sum(pend))}</div><div class="s">${pend.length}টি${rej.length ? ` · <span class="up">${rej.length}টি বাতিল</span>` : ""}</div></div>
+      <div class="card kpi"><div class="l">${I("layers")}${esc(teamN(ME.team))} টিমের মোট</div><div class="v num">${fmt(sum(teamM))}</div><div class="s">এই মাসে, ${teamM.length}টি এন্ট্রি</div></div>
+    </div>
+    ${ME.approver ? `<a class="card mt approve-cta" href="#approvals"><div class="ic t-b">${I("check")}</div><div style="flex:1"><b>অনুমোদনের অপেক্ষায় ${allPend.length}টি খরচ</b><div class="small muted">সব টিম মিলিয়ে ${fmt(sum(allPend))} — যাচাই করে অনুমোদন দিন</div></div><span class="btn sm pri">অনুমোদন প্যানেল</span></a>` : ""}
+    <div class="grid g-dash mt">
+      <div class="card"><div class="card-h"><h3>আমার সাম্প্রতিক জমা</h3><a class="small" href="#mine">সব দেখুন</a></div>
+        ${recent.length ? `<div class="tw" style="margin-top:8px"><table class="tbl cards"><tbody>${recent.map((e) => portalRow(e, false)).join("")}</tbody></table></div>` : empty("এখনো কিছু জমা দেননি", "প্রথম খরচটি জমা দিন — ব্যাংক, বিকাশ, নগদ বা ডলার হলে ট্রানজ্যাকশন আইডি সাথে রাখুন।", `<button class="btn pri" data-act="newExpense">${I("plus")}নতুন খরচ জমা দিন</button>`)}
+      </div>
+      <div class="card"><div class="card-h"><h3>${esc(teamN(ME.team))} — কে কত জমা দিয়েছে</h3><span>${fm(monthNow())}</span></div><div class="card-b" style="padding-top:8px">
+        ${byWho.length ? byWho.map(([n, v, p]) => `<div class="list-row"><div class="av">${esc(n.slice(0, 1))}</div><div style="flex:1;min-width:0"><b style="font-weight:600">${esc(n)}</b>${p ? `<div class="small muted">অপেক্ষায় ${fmt(p)}</div>` : ""}</div><b class="num">${fmt(v)}</b></div>`).join("") : `<p class="muted small">এই মাসে টিমের কোনো খরচ জমা নেই।</p>`}
+        <div class="tip">${I("alert")}<span>ব্যাংক, বিকাশ, নগদ বা ডলারের খরচে <b>ট্রানজ্যাকশন আইডি</b> দিতে হয়। একই আইডি অন্য কেউ আগে জমা দিয়ে থাকলে সফটওয়্যার জানিয়ে দেবে কে, কবে জমা দিয়েছে।</span></div>
+      </div></div>
+    </div>`;
+};
+
+V.mine = () => {
+  const f = UI.pm, { from, to } = monthRange(f.month || monthNow());
+  let list = f.scope === "team" ? S.expenses.filter((e) => e.team === ME.team) : mineList();
+  list = list.filter((e) => inRange(e.date, from, to) && (!f.status || (f.status === "wait" ? e.approval === "pending" : f.status === "rej" ? e.approval === "rejected" : countable(e))));
+  list.sort((a, b) => (b.date + (b.createdAt || "")).localeCompare(a.date + (a.createdAt || "")));
+  const valid = list.filter((e) => e.approval !== "rejected");
+  return ph("খরচের তালিকা", "আপনার জমা দেওয়া খরচ আর অনুমোদনের অবস্থা", `<button class="btn pri" data-act="newExpense">${I("plus")}নতুন খরচ</button>`) +
+    `<div class="card"><div class="fbar">
+      <div class="seg"><button class="${f.scope === "me" ? "on" : ""}" data-act="pmScope" data-v="me">আমার</button><button class="${f.scope === "team" ? "on" : ""}" data-act="pmScope" data-v="team">পুরো টিম</button></div>
+      <input type="month" class="in w" data-f="pm.month" value="${f.month}">
+      <select class="in" data-f="pm.status">${opt("", "সব অবস্থা", f.status)}${opt("ok", "অনুমোদিত", f.status)}${opt("wait", "অনুমোদন বাকি", f.status)}${opt("rej", "বাতিল", f.status)}</select>
+    </div>
+    <div class="sumstrip"><span>এন্ট্রি<b class="num">${list.length}</b></span><span>মোট<b class="num">${fmt(sum(valid))}</b></span><span>অনুমোদিত<b class="num" style="color:var(--green)">${fmt(sum(valid.filter(countable)))}</b></span><span>অপেক্ষায়<b class="num" style="color:var(--blue)">${fmt(sum(valid.filter((e) => e.approval === "pending")))}</b></span></div>
+    ${list.length ? `<div class="tw"><table class="tbl cards"><thead><tr><th>তারিখ</th><th>বিবরণ</th><th>ক্যাটাগরি</th><th>পেমেন্ট</th><th>অবস্থা</th><th class="right">টাকা</th><th></th></tr></thead><tbody>${list.map((e) => portalRow(e, f.scope === "team")).join("")}</tbody></table></div>` : empty("এই মাসে কিছু নেই", "অন্য মাস বেছে নিন বা নতুন খরচ জমা দিন।")}
+    </div>`;
+};
+
+V.profile = () =>
+  ph("প্রোফাইল", "আপনার লগইন, পাসওয়ার্ড আর ভাষা") +
+  `<div class="card"><div class="card-b"><div class="row" style="gap:14px"><div class="av" style="width:54px;height:54px;font-size:22px">${esc((ME.name || "?").slice(0, 1))}</div><div><b style="font-size:17px">${esc(ME.name)}</b><div class="small muted">@${esc(ME.username)} · ${esc(teamN(ME.team))} · ${ROLE_LABEL[ME.role]}</div>${ME.empId ? `<div class="small muted">কর্মী: ${esc(empN(ME.empId))}</div>` : `<div class="small muted">টিমের শেয়ার্ড লগইন</div>`}</div></div></div></div>
+  <div class="card mt"><div class="card-h"><h3>পাসওয়ার্ড বদলান</h3></div><div class="card-b">${pwForm()}</div></div>
+  <div class="card mt"><div class="card-h"><h3>ভাষা ও থিম</h3></div><div class="card-b"><div class="row wrap" style="gap:16px"><div class="seg"><button class="${LANG === "bn" ? "on" : ""}" data-act="setLang" data-v="bn">বাংলা</button><button class="${LANG === "en" ? "on" : ""}" data-act="setLang" data-v="en">English</button></div><div class="seg"><button class="${curTheme() === "light" ? "on" : ""}" data-act="setTheme" data-v="light">${I("sun")} দিন</button><button class="${curTheme() === "dark" ? "on" : ""}" data-act="setTheme" data-v="dark">${I("moon")} রাত</button></div></div></div></div>
+  <div class="row mt"><button class="btn dng" data-act="logout">লগ আউট</button></div>`;
+
+/* ---------- approvals (CEO + approver) ---------- */
+V.approvals = () => {
+  const tf = UI.apTeam;
+  const pendAll = S.expenses.filter((e) => e.approval === "pending");
+  const pend = pendAll.filter((e) => !tf || e.team === tf).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  const teamsWith = S.cfg.teams.filter((t) => pendAll.some((e) => e.team === t.id));
+  const done = S.expenses.filter((e) => e.approval === "rejected" || (e.approvedAt && e.approval === "approved" && e.createdBy !== "ceo" && e.createdBy !== ME.uid)).sort((a, b) => (b.approvedAt || b.updatedAt || 0) - (a.approvedAt || a.updatedAt || 0)).slice(0, 12);
+  const card = (e) => `<div class="ap-row">
+    <div class="av">${esc(subN(e).slice(0, 1))}</div>
+    <div class="ap-main">
+      <div class="row between wrap" style="gap:6px"><b class="ap-t">${esc(e.title)}</b><b class="num ap-amt">${fmt(e.amount)}</b></div>
+      <div class="ap-meta"><span class="chip">${esc(teamN(e.team))}</span>${catChip(e.category)}<span>${fd(e.date)}</span><span>${esc(accN(e.account))}</span>${e.vendor ? `<span>${esc(e.vendor)}</span>` : ""}<span class="num">${esc(e.vno || "")}</span></div>
+      ${e.txnId ? `<div class="ap-txn">TrxID: <b class="num">${esc(e.txnId)}</b></div>` : e.account && acc(e.account)?.type !== "cash" ? `<div class="ap-txn warn">ট্রানজ্যাকশন আইডি নেই</div>` : ""}
+      ${e.dollar ? `<div class="small">ডলার: <b class="num">${usd(e.dollar.usd)}</b> @ ৳${e.dollar.rate}</div>` : ""}
+      ${e.category === "salary" && e.salaryFor ? `<div class="small">${salTypeN(e.salaryType)}: <b>${esc(empN(e.salaryFor))}</b> — ${e.salaryMonth ? fm(e.salaryMonth) : ""}</div>` : ""}
+      <div class="small muted">জমা দিয়েছেন: <b style="display:inline">${esc(subN(e))}</b>${e.createdByName && e.createdByName !== subN(e) ? ` (লগইন: ${esc(e.createdByName)})` : ""}${e.notes ? ` — ${esc(e.notes)}` : ""}</div>
+      ${e.receiptId || e.receiptData ? `<div class="rcpt" style="margin-top:6px">${receiptThumb(e)}</div>` : ""}
+    </div>
+    <div class="ap-act">${ME.approver ? `<button class="btn sm dng" data-act="reject" data-id="${e.id}">বাতিল</button><button class="btn sm pri" data-act="approve" data-id="${e.id}">${I("ok")}অনুমোদন</button>` : `<span class="st wait">অপেক্ষমাণ</span>`}</div>
+  </div>`;
+  return ph("অনুমোদন", "টিমগুলোর জমা দেওয়া খরচ যাচাই করে অনুমোদন দিন — অনুমোদনের পরেই খরচ হিসাবে যোগ হয়", ME.approver && pend.length ? `<button class="btn pri" data-act="approveAll">${I("ok")}সব অনুমোদন দিন (${pend.length})</button>` : "") +
+    `<div class="card"><div class="fbar"><div class="seg"><button class="${!tf ? "on" : ""}" data-act="apTeam" data-v="">সব টিম (${pendAll.length})</button>${teamsWith.map((t) => `<button class="${tf === t.id ? "on" : ""}" data-act="apTeam" data-v="${t.id}">${esc(t.name)} (${pendAll.filter((e) => e.team === t.id).length})</button>`).join("")}</div></div>
+    <div class="card-h" style="padding-top:12px"><h3>অপেক্ষমাণ (${pend.length})</h3><span>মোট ${fmt(sum(pend))}</span></div>
+    <div class="card-b" style="padding-top:6px">${pend.length ? pend.map(card).join("") : empty("অপেক্ষমাণ কিছু নেই", "টিমগুলো নতুন খরচ জমা দিলে এখানে দেখা যাবে।")}</div></div>
+    <div class="card mt"><div class="card-h"><h3>সাম্প্রতিক সিদ্ধান্ত</h3></div><div class="card-b" style="padding-top:6px">${done.length ? done.map((e) => `<div class="list-row"><div style="flex:1;min-width:0"><b style="font-weight:600">${esc(e.title)}</b><div class="small muted">${fd(e.date)} — ${esc(teamN(e.team))}, ${esc(subN(e))} — সিদ্ধান্ত: ${esc(apprN(e))}${e.rejectReason ? " — কারণ: " + esc(e.rejectReason) : ""}</div></div>${stChip(e)}<b class="num">${fmt(e.amount)}</b></div>`).join("") : `<p class="muted small">এখনো কোনো সিদ্ধান্ত নেই।</p>`}</div></div>`;
+};
+async function approveOne(e) {
+  return Store.save("expenses", { ...e, approval: "approved", approvedBy: ME.manager ? S.cfg.defaultApprover || "" : ME.empId || "", approvedAt: Date.now() });
+}
+
+/* ---------- CEO: team submissions on dashboard ---------- */
+function submitBoard() {
+  const { from, to } = monthRange(UI.dashMonth || monthNow());
+  const list = S.expenses.filter((e) => inRange(e.date, from, to) && e.approval !== "rejected" && (e.team || e.createdBy !== ME.uid));
+  const byTeam = groupBy(list, (e) => e.team || "");
+  const teams = [...S.cfg.teams.filter((t) => byTeam[t.id]), ...(byTeam[""] ? [{ id: "", name: "টিম নেই" }] : [])];
+  if (!teams.length) return "";
+  return `<div class="card mt"><div class="card-h"><h3>কে কত খরচ জমা দিয়েছে</h3><span>${fm(UI.dashMonth || monthNow())} — অপেক্ষমাণসহ</span></div><div class="card-b"><div class="sb-grid">${teams
+    .map((t) => {
+      const a = byTeam[t.id] || [], pend = a.filter((e) => e.approval === "pending");
+      const who = Object.entries(groupBy(a, (e) => subN(e))).map(([n, x]) => [n, sum(x), x.length]).sort((p, q) => q[1] - p[1]);
+      return `<div class="sb-team"><div class="row between"><b>${esc(t.name)}</b><b class="num">${fmt(sum(a))}</b></div><div class="small muted">${a.length}টি এন্ট্রি${pend.length ? ` · <a href="#approvals" data-act="apTeamGo" data-v="${t.id}">${pend.length}টি অপেক্ষায়</a>` : ""}</div>${who.map(([n, v, c]) => `<div class="lg" style="margin-top:7px"><span class="av sm">${esc(n.slice(0, 1))}</span><span class="n">${esc(n)} <span class="muted small">(${c})</span></span><b class="num">${fmt(v)}</b></div>`).join("")}</div>`;
+    })
+    .join("")}</div></div></div>`;
+}
+const _dashV = V.dashboard;
+V.dashboard = () => {
+  const h = _dashV();
+  const i = h.indexOf('<div class="grid g-dash mt">');
+  return i > 0 ? h.slice(0, i) + submitBoard() + h.slice(i) : h + submitBoard();
+};
+
+/* ---------- CEO: member logins ---------- */
+UI.users = null;
+async function loadUsers() {
+  try {
+    const r = await Store.request("/api/users");
+    UI.users = r.users || [];
+    UI.ceoInfo = r.ceo;
+  } catch (e) {
+    UI.users = [];
+    toast(esc(e.message || "ইউজার তালিকা আনা যায়নি"), "err");
+  }
+  if (UI.page === "access") render();
+}
+V.access = () => {
+  if (UI.users === null) { loadUsers(); return `<div class="loading"><div class="spin"></div>লোড হচ্ছে…</div>`; }
+  const users = UI.users;
+  const roleChip = (r) => `<span class="role-chip ${r}">${ROLE_LABEL[r] || r}</span>`;
+  const groups = S.cfg.teams.map((t) => [t, users.filter((u) => u.team === t.id)]);
+  const orphan = users.filter((u) => !team(u.team));
+  const row = (u) => `<tr>
+    <td class="c-main"><div class="row"><div class="av">${esc(u.name.slice(0, 1))}</div><div><b>${esc(u.name)}</b><small>@${esc(u.username)}</small></div></div></td>
+    <td class="c-meta">${roleChip(u.role)} ${u.employeeId ? `<span class="small muted">ব্যক্তিগত: ${esc(empN(u.employeeId))}</span>` : `<span class="small muted">টিমের শেয়ার্ড লগইন</span>`}</td>
+    <td class="c-hide small muted">${u.lastLogin ? fd(ymd(new Date(u.lastLogin))) : "কখনো না"}</td>
+    <td class="c-meta">${u.active ? '<span class="st paid">সক্রিয়</span>' : '<span class="st rej">বন্ধ</span>'}</td>
+    <td class="acts"><button class="btn sm" data-act="editUser" data-id="${u.id}">${I("edit")}এডিট</button></td></tr>`;
+  return ph("মেম্বার লগইন", "প্রতিটি টিম বা মেম্বারের আলাদা ইউজারনেম-পাসওয়ার্ড — তারা শুধু খরচ জমা দিতে পারবে, CEO প্যানেলে ঢুকতে পারবে না", `<button class="btn pri" data-act="newUser">${I("plus")}নতুন লগইন</button>`) +
+    `<div class="grid g3">
+      <div class="card role-card"><b>${ROLE_LABEL.member}</b><p>নিজের টিমের খরচ জমা দেয়, নিজের টিমের তালিকা দেখে। বেতন, ব্যালেন্স, রিপোর্ট বা সেটিংস দেখতে পারে না।</p></div>
+      <div class="card role-card"><b>${ROLE_LABEL.approver}</b><p>টিম মেম্বারের সব সুবিধা + সব টিমের জমা দেওয়া খরচ অনুমোদন বা বাতিল করতে পারে (যেমন মুগ্ধ)।</p></div>
+      <div class="card role-card"><b>${ROLE_LABEL.ceo}</b><p>পুরো প্যানেল। লগইন: <b>@${esc(UI.ceoInfo?.username || "—")}</b> — সার্ভারের CEO_USERNAME / CEO_PASSWORD থেকে।</p></div>
+    </div>
+    ${groups.map(([t, us]) => `<div class="card mt"><div class="card-h"><h3>${esc(t.name)}</h3><span>${us.length}টি লগইন</span></div>${us.length ? `<div class="tw" style="margin-top:8px"><table class="tbl cards"><tbody>${us.map(row).join("")}</tbody></table></div>` : `<div class="card-b"><p class="muted small" style="margin:0">এই টিমের কোনো লগইন নেই। <a href="#" data-act="newUser" data-team="${t.id}">লগইন তৈরি করুন</a></p></div>`}</div>`).join("")}
+    ${orphan.length ? `<div class="card mt"><div class="card-h"><h3>টিম নেই</h3></div><div class="tw"><table class="tbl cards"><tbody>${orphan.map(row).join("")}</tbody></table></div></div>` : ""}`;
+};
+function userForm(u, teamPre) {
+  const isNew = !u;
+  const r = u ? { ...u } : { role: "member", team: teamPre || S.cfg.teams[0]?.id || "", active: true, employeeId: "" };
+  const personal = !!r.employeeId;
+  MCTX = { kind: "user", rec: r };
+  modal({
+    title: isNew ? "নতুন লগইন তৈরি" : "লগইন এডিট",
+    body: `<div class="fg">
+      ${F("নাম (যেমন দেখাবে)", "uname", inp("uname", r.name, 'placeholder="যেমন: Team Beta বা Mugdho"'), { req: true })}
+      ${F("ইউজারনেম", "uuser", inp("uuser", r.username, 'autocomplete="off" autocapitalize="none" placeholder="যেমন: beta বা mugdho"'), { req: true, hint: "ছোট হাতের ইংরেজি, সংখ্যা, . _ - @" })}
+      ${F(isNew ? "পাসওয়ার্ড" : "নতুন পাসওয়ার্ড (বদলাতে চাইলে)", "upass", inp("upass", "", 'type="text" autocomplete="new-password" placeholder="অন্তত ৬ অক্ষর"'), { req: isNew })}
+      ${F("টিম", "uteam", sel("uteam", teamOpts(r.team)), { req: true })}
+      ${F("ভূমিকা", "urole", sel("urole", opt("member", ROLE_LABEL.member, r.role) + opt("approver", ROLE_LABEL.approver, r.role)))}
+      ${F("লগইনের ধরন", "utype", sel("utype", opt("team", "টিমের শেয়ার্ড লগইন (জমার সময় কর্মী বেছে নেবে)", personal ? "person" : "team") + opt("person", "একজন কর্মীর ব্যক্তিগত লগইন", personal ? "person" : "team"), "data-utype"))}
+      <div class="fl full" id="uempBox">${`<label>কোন কর্মী</label>` + sel("uemp", opt("__new", "+ নতুন কর্মী হিসেবে যোগ করুন (এই নামে)", r.employeeId ? "" : "__new") + empOpts(r.employeeId))}<div class="hint">ব্যক্তিগত লগইনে জমা দেওয়া সব খরচ এই কর্মীর নামে যাবে</div></div>
+      <label class="toggle full"><input type="checkbox" name="uactive" ${r.active !== false ? "checked" : ""}><span>সক্রিয় <span class="small muted">(বন্ধ করলে আর লগইন করতে পারবে না, পুরনো এন্ট্রি থাকবে)</span></span></label>
+    </div>`,
+    foot: `${!isNew ? `<button class="btn dng" data-act="delUser" data-id="${r.id}" style="margin-right:auto">${I("trash")}মুছুন</button>` : ""}<button class="btn" data-act="closeModal">বাতিল</button><button class="btn pri" data-act="saveUser">${isNew ? "লগইন তৈরি করুন" : "সেভ করুন"}</button>`,
+  });
+  const t = () => ($("#uempBox").style.display = fv("utype") === "person" ? "" : "none");
+  $("[data-utype]").onchange = t;
+  t();
+}
+async function saveUser(btn) {
+  if (!need(["uname", "uuser", "uteam"])) return;
+  const r = MCTX.rec, isNew = !r.id;
+  const pass = fv("upass");
+  if (isNew && pass.length < 6) return toast("পাসওয়ার্ড অন্তত ৬ অক্ষরের হবে", "err");
+  busy(btn, true);
+  try {
+    let employeeId = "";
+    if (fv("utype") === "person") {
+      employeeId = fv("uemp");
+      if (employeeId === "__new" || !employeeId) {
+        const e = await Store.save("employees", { name: fv("uname"), team: fv("uteam"), active: true, salary: 0, role: "" });
+        employeeId = e.id;
+      }
+    }
+    const body = { name: fv("uname"), username: fv("uuser").toLowerCase(), team: fv("uteam"), role: fv("urole"), employeeId, active: fv("uactive") };
+    if (pass) body.password = pass;
+    await Store.request(isNew ? "/api/users" : "/api/users/" + r.id, { method: isNew ? "POST" : "PATCH", body: JSON.stringify(body) });
+    closeModal();
+    toast(isNew ? `লগইন তৈরি হয়েছে — ইউজারনেম: ${esc(body.username)}` : "লগইন আপডেট হয়েছে");
+    UI.users = null;
+    render();
+  } catch (e) {
+    busy(btn, false);
+    toast(esc(e.message || "সেভ হয়নি"), "err");
+  }
+}
+
+Object.assign(ACT, {
+  newExpense: () => {
+    closeAi();
+    $("#bellPanel").classList.remove("open");
+    if (ME.manager && isMobile()) return quickAdd();
+    expenseForm();
+  },
+  approve: async (d, b) => {
+    const e = S.expenses.find((x) => x.id === d.id);
+    if (!e) return;
+    busy(b, true, tr("…"));
+    try { await approveOne(e); toast("অনুমোদিত হয়েছে"); } catch { busy(b, false); }
+  },
+  reject: (d) => {
+    const e = S.expenses.find((x) => x.id === d.id);
+    if (!e) return;
+    modal({
+      title: "খরচ বাতিল",
+      body: `<p style="margin-top:0"><b>${esc(e.title)}</b> — ${fmt(e.amount)}</p>${F("বাতিলের কারণ (জমাদাতা দেখতে পাবে)", "rr", inp("rr", "", 'placeholder="যেমন: রসিদ নেই, টাকা মিলছে না"'))}`,
+      foot: `<button class="btn" data-act="closeModal">ফিরে যান</button><button class="btn dng fill" id="rjGo">বাতিল করুন</button>`,
+    });
+    $("#rjGo").onclick = async () => {
+      await Store.save("expenses", { ...e, approval: "rejected", rejectReason: fv("rr"), approvedBy: ME.empId || "", approvedAt: Date.now() }).catch(() => {});
+      closeModal();
+      toast("খরচ বাতিল করা হয়েছে");
+    };
+  },
+  approveAll: () => {
+    const list = S.expenses.filter((e) => e.approval === "pending" && (!UI.apTeam || e.team === UI.apTeam));
+    confirmBox(`${list.length}টি খরচ অনুমোদন দেবেন?`, `মোট ${fmt(sum(list))}। অনুমোদনের পর এগুলো খরচের হিসাবে যোগ হবে।`, "সব অনুমোদন দিন", async () => {
+      let ok = 0, fail = 0;
+      for (const e of list) { try { await approveOne(e); ok++; } catch { fail++; } banner(`অনুমোদন হচ্ছে… ${ok + fail}/${list.length}`); }
+      banner("");
+      toast(`${ok}টি অনুমোদিত${fail ? `, ${fail}টি হয়নি` : ""}`, fail ? "err" : "");
+    }, false);
+  },
+  apTeam: (d) => { UI.apTeam = d.v; render(); },
+  apTeamGo: (d) => { UI.apTeam = d.v; location.hash = "#approvals"; },
+  pmScope: (d) => { UI.pm.scope = d.v; render(); },
+  newUser: (d) => userForm(null, d.team),
+  editUser: (d) => userForm((UI.users || []).find((u) => u.id === d.id)),
+  saveUser: (d, b) => saveUser(b),
+  delUser: (d) => confirmBox("লগইন মুছবেন?", "এই ইউজারনেম দিয়ে আর লগইন করা যাবে না। তাদের জমা দেওয়া খরচগুলো থাকবে।", "মুছে ফেলুন", async () => {
+    try { await Store.request("/api/users/" + d.id, { method: "DELETE" }); UI.users = null; render(); toast("লগইন মুছে ফেলা হয়েছে"); } catch (e) { toast(esc(e.message), "err"); }
+  }),
+});
+
+Object.assign(window.EN_DICT, {
+  "নতুন খরচ জমা দিন": "Submit new expense", "জমা দিন": "Submit", "আবার জমা দিন": "Resubmit", "খরচের তথ্য": "Expense details", "পেমেন্ট": "Payment", "কে ও প্রমাণ": "Who & proof",
+  "ট্রানজ্যাকশন আইডি / রেফারেন্স": "Transaction ID / reference", "ট্রানজ্যাকশন আইডি": "Transaction ID", "কত ডলার ($)": "Dollars ($)", "রেট (৳ প্রতি $)": "Rate (৳ per $)", "কার বেতন / পেমেন্ট": "Paid to (employee)", "কোন মাসের": "For month",
+  "বাধ্যতামূলক — একই আইডি দিয়ে দুবার জমা দেওয়া যাবে না": "Required — the same ID can't be submitted twice", "দিলে একই খরচ দুবার তোলা আটকানো যাবে": "Adding it blocks double entries", "নগদ খরচে ঐচ্ছিক": "Optional for cash",
+  "এই ট্রানজ্যাকশন আগেই জমা হয়েছে": "This transaction was already submitted", "এই বেতন আগেই তোলা হয়েছে": "This salary was already entered", "একই রকম খরচ আগেই আছে": "A similar expense already exists",
+  "এটা আলাদা খরচ — তবুও জমা দিন": "It's a different expense — submit anyway", "ঠিক আছে": "OK", "মেম্বার লগইন": "Member logins", "নতুন লগইন": "New login", "টিম মেম্বার": "Team member", "অনুমোদনকারী (Accounts)": "Approver (Accounts)", "CEO / অ্যাডমিন": "CEO / Admin",
+  "খরচের তালিকা": "Expense list", "আমার": "Mine", "পুরো টিম": "Whole team", "প্রোফাইল": "Profile", "হোম": "Home", "আমার প্যানেল": "My panel", "সব অনুমোদন দিন": "Approve all", "ইউজারনেম বা পাসওয়ার্ড সঠিক নয়": "Username or password is incorrect",
+  "ইউজারনেম ও পাসওয়ার্ড দুটোই লিখুন": "Enter both username and password", "সার্ভারের সাথে সংযোগ হচ্ছে না — ইন্টারনেট দেখুন": "Can't reach the server — check your internet", "ইউজারনেম বা ইমেইল": "Username or email",
+  "কে কত খরচ জমা দিয়েছে": "Who submitted how much", "অপেক্ষমাণসহ": "incl. pending", "টিমের শেয়ার্ড লগইন": "Shared team login", "লগ আউট": "Sign out",
+});
+
+/* ---------- execPlan wrapper: portal users confirm AI entries in the form ---------- */
+const _execPlan = execPlan;
+execPlan = async function (p, text, entry) {
+  if (!ME.manager) {
+    if (p.intent === "add_expense" && p.expenses && p.expenses[0]) {
+      const e = p.expenses[0];
+      closeAi();
+      expenseForm(null, { date: e.date, title: e.title, amount: e.amount, category: e.category, account: e.account || S.cfg.accounts[0]?.id, vendor: e.vendor || "", notes: "AI: " + text, source: "ai", ...(e.category === "dollar" && e.usd ? { dollar: { usd: e.usd, rate: e.rate } } : {}) });
+      return `<div class="lead">${I("edit")} ফর্মে তথ্য বসানো হয়েছে — ট্রানজ্যাকশন আইডি দিয়ে যাচাই করে জমা দিন।</div>`;
+    }
+    if (["reminder", "float", "fund", "stock"].includes(p.intent)) return `<div class="lead">এই কাজটা শুধু CEO প্যানেল থেকে করা যায়।</div>`;
+  }
+  return _execPlan(p, text, entry);
+};
+
 /* ================= events & init ================= */
 document.addEventListener("click", (ev) => {
   const b = ev.target.closest("[data-act]");
@@ -8921,32 +9302,6 @@ function authSave() {
   // Server maintains the HttpOnly session cookie.
 }
 
-async function logout() {
-  try {
-    await fetch("/api/auth/logout", {
-      method: "POST",
-      credentials: "same-origin"
-    });
-  } catch (error) {
-    console.warn("Logout request failed", error);
-  }
-
-  AUTHED = false;
-
-  try {
-    localStorage.removeItem("moas-auth");
-    sessionStorage.removeItem("moas-auth");
-  } catch {}
-
-  closeModal();
-  closeAi();
-
-  const panel = $("#bellPanel");
-  if (panel) panel.classList.remove("open");
-
-  render();
-}
-
 let gateFails = 0,
   gateLockUntil = 0;
 function gateShow() {
@@ -8971,82 +9326,6 @@ function gateShow() {
   }
 }
 
-async function gateTry() {
-  const err = $("#gErr");
-  const btn = $("#gGo");
-
-  if (Date.now() < gateLockUntil) {
-    err.textContent = "Too many attempts. Try again later.";
-    return;
-  }
-
-  const email = $("#gEmail").value.trim().toLowerCase();
-  const password = $("#gPass").value;
-
-  if (!email || !password) {
-    err.textContent = "Enter email and password.";
-    return;
-  }
-
-  btn.disabled = true;
-  btn.textContent = "Logging in...";
-  err.textContent = "";
-
-  try {
-    // MOAS LOGIN DIAGNOSTIC V1
-
-    const response = await fetch("/api/auth/login", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({ email, password })
-    });
-
-
-    if (!response.ok) {
-      gateFails++;
-
-      if (gateFails >= 5) {
-        gateLockUntil = Date.now() + 30000;
-        gateFails = 0;
-      }
-
-      err.textContent =
-        response.status === 401
-          ? "Invalid email or password."
-          : "Login failed. Please try again.";
-      return;
-    }
-
-    gateFails = 0;
-    AUTHED = true;
-    await Store.init();
-
-    $("#gPass").value = "";
-    $("#gate").classList.remove("on");
-
-    render();
-    setTimeout(remDailyNotice, 1500);
-
-  } catch (error) {
-    console.error("Login failed:", error);
-    err.textContent = "Cannot connect to backend server.";
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "Login";
-  }
-}
-
-
-async function changePw() {
-  toast(
-    "Password changes must be configured on the server.",
-    "err"
-  );
-}
-
 $("#gGo").addEventListener("click", gateTry);
 ["gEmail", "gPass"].forEach((id) =>
   $("#" + id).addEventListener("keydown", (e) => {
@@ -9064,22 +9343,6 @@ $("#logoutBtn").addEventListener("click", logout);
 
 AUTHED = false;
 
-fetch("/api/auth/me", {
-  credentials: "same-origin"
-})
-.then(async response => {
-  if (response.ok) {
-    await Store.init();
-  }
-})
-.catch(error => {
-  console.warn("Session restore failed:", error.message);
-  AUTHED = false;
-  render();
-});
-
-
-
 let rotI = 0;
 setInterval(() => {
   if (document.activeElement !== $("#aiIn")) {
@@ -9095,8 +9358,7 @@ applyStatic();
 nav();
 Store.init().catch((e) => {
   console.error(e);
-  ME.mode = "local";
-  Store.loadLocal();
+  AUTHED = false;
   loaded();
-  setSync();
+  render();
 });

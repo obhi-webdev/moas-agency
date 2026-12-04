@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MOAS BD Data Backup</title>
+<style>
+body{font-family:system-ui;background:#f3f4f7;margin:0;padding:35px 15px;color:#0e1a2f}
+main{max-width:550px;margin:50px auto;background:white;padding:30px;border-radius:16px;box-shadow:0 8px 30px #0001}
+h1{font-size:24px}
+p{line-height:1.7}
+button{background:#ff5c00;color:white;border:0;border-radius:10px;padding:15px 22px;font-size:16px;font-weight:700;cursor:pointer}
+#status{white-space:pre-wrap;background:#f5f6f8;padding:15px;border-radius:10px;margin:20px 0}
+</style>
+</head>
+<body>
+<main>
+<h1>MOAS BD — Data Backup</h1>
+<p>Export your existing browser expense data before MongoDB migration.</p>
+<div id="status">Checking local data...</div>
+<button id="download" disabled>Download JSON Backup</button>
+<p><small>Backup remains on your computer. No data is uploaded or deleted.</small></p>
+</main>
+<script>
+(async function(){
+  const status=document.getElementById("status");
+  const button=document.getElementById("download");
+  const raw=localStorage.getItem("moas-expense-v1");
+
+  if(!raw){
+    status.textContent="No existing local expense data found for this website origin.";
+    return;
+  }
+
+  let data;
+  try{
+    data=JSON.parse(raw);
+    if(!data || typeof data!=="object" || Array.isArray(data)){
+      throw new Error("Invalid data structure");
+    }
+  }catch(e){
+    status.textContent="Existing data could not be parsed. Do not delete browser storage.";
+    return;
+  }
+
+  const modules=[
+    "expenses","income","employees","payroll","vendors",
+    "vouchers","dollars","plans","transfers","reminders",
+    "floats","assets","stock"
+  ];
+
+  const counts=modules.map(k=>({
+    module:k,
+    count:Array.isArray(data[k])?data[k].length:0
+  }));
+
+  const total=counts.reduce((n,x)=>n+x.count,0);
+
+  status.textContent=
+    "Website: "+location.origin+"\n"+
+    "Total records: "+total+"\n"+
+    counts.map(x=>x.module+": "+x.count).join("\n");
+
+  button.disabled=false;
+
+  button.onclick=()=>{
+    const timestamp=new Date().toISOString()
+      .replace(/[:.]/g,"-");
+
+    const backup={
+      application:"MOAS BD Expense Manager",
+      exportedAt:new Date().toISOString(),
+      sourceOrigin:location.origin,
+      storageKey:"moas-expense-v1",
+      data
+    };
+
+    const blob=new Blob(
+      [JSON.stringify(backup,null,2)],
+      {type:"application/json"}
+    );
+
+    const url=URL.createObjectURL(blob);
+    const a=document.createElement("a");
+    a.href=url;
+    a.download="MOAS-BD-Backup-"+timestamp+".json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),30000);
+
+    status.textContent += "\n\nBackup download requested.";
+  };
+})();
+</script>
+</body>
+</html>
