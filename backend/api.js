@@ -27,7 +27,7 @@ class HttpError extends Error {
   constructor(status, code, message, info) { super(message || code); this.status = status; this.code = code; this.info = info; }
 }
 
-function createApi({ store, env = process.env, now = () => Date.now() }) {
+function createApi({ store, env = process.env, now = () => Date.now(), fetchImpl = globalThis.fetch }) {
   const ceoUser = pickEnv(env, ["CEO_USERNAME", "ADMIN_EMAIL", "ADMIN_USERNAME", "LOGIN_EMAIL", "CEO_EMAIL"]);
   const ceoPass = pickEnv(env, ["CEO_PASSWORD", "ADMIN_PASSWORD", "LOGIN_PASSWORD"]);
   const ceoHash = pickEnv(env, ["ADMIN_PASSWORD_HASH", "CEO_PASSWORD_HASH"]);
@@ -128,6 +128,17 @@ function createApi({ store, env = process.env, now = () => Date.now() }) {
     const d = { id: newId(), date: doc.date, usd, rate: Math.round(rate * 100) / 100, bdt: Number(doc.amount), vendor: doc.vendor || "", account: doc.account, purpose: doc.title, team: doc.team || "", expenseId: doc.id, txnId: doc.txnId || "", createdBy: user.id, createdAt: now(), updatedAt: now() };
     await store.put("dollars", d);
     doc.dollarId = d.id;
+  }
+
+  /* dollar vendors (set by CEO with a fixed rate): taka ÷ rate = USD, worked out on the server */
+  async function applyDollarVendor(doc) {
+    const dv = (await store.all("vendors")).filter((v) => Number(v.dollarRate) > 0);
+    if (!dv.length) return;
+    const v = dv.find((x) => norm(x.name) === norm(doc.vendor));
+    if (!v) throw new HttpError(422, "dollar_vendor", "ডলার ভেন্ডর বেছে নিন");
+    const rate = Number(v.dollarRate);
+    doc.vendor = v.name;
+    doc.dollar = { usd: Math.round((Number(doc.amount) / rate) * 100) / 100, rate };
   }
 
   function sanitizeContent(body) {
@@ -233,6 +244,7 @@ function createApi({ store, env = process.env, now = () => Date.now() }) {
         doc.source = ["form", "quick", "ai"].includes(body.source) ? body.source : "form";
         delete doc.vno;
       }
+      if (doc.category === "dollar") await applyDollarVendor(doc);
       await validateContent(cfg, doc, user, !existing);
       computeKeys(doc);
       await checkDuplicates(cfg, doc, existing, { soft: !existing && !body.confirmDup });
@@ -245,6 +257,49 @@ function createApi({ store, env = process.env, now = () => Date.now() }) {
       throw e;
     }
     return doc;
+  }
+
+
+  /* ---------- AI receipt scan (Anthropic API, key in env) ---------- */
+  const aiKey = pickEnv(env, ["ANTHROPIC_API_KEY", "CLAUDE_API_KEY"]);
+  const aiModel = pickEnv(env, ["AI_MODEL"]) || "claude-sonnet-5-5";
+  async function aiScan(cfg, body) {
+    if (!aiKey) throw new HttpError(503, "ai_off", "AI স্ক্যান চালু নেই — সার্ভারে ANTHROPIC_API_KEY সেট করুন");
+    const m = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(String(body.image || ""));
+    if (!m) throw new HttpError(422, "invalid", "ছবি পড়া যায়নি");
+    if (m[2].length > 2_000_000) throw new HttpError(413, "too_large", "ছবিটি অনেক বড়");
+    const vendors = (await store.all("vendors")).map((v) => v.name + (Number(v.dollarRate) > 0 ? " (dollar vendor, rate " + v.dollarRate + ")" : ""));
+    const accounts = (cfg.accounts || []).map((a) => `${a.id}: ${a.name} (${a.type})`);
+    const cats = (cfg.categories || []).map((c) => `${c.id}: ${c.name}`);
+    const prompt = `This is a payment screenshot or receipt from a Bangladeshi company (bank app, bKash, Nagad, card, invoice). Extract the payment.
+Known vendors: ${vendors.join("; ") || "none"}
+Company accounts (id: name (type)): ${accounts.join("; ") || "none"}
+Expense categories (id: name): ${cats.join("; ") || "none"}
+Reply with ONLY a JSON object, no prose:
+{"is_payment":true|false,"date":"YYYY-MM-DD or empty","amount":number (taka paid, total incl. charge only if the charge is part of the payment; 0 if unknown),"txn_id":"transaction ID / reference exactly as shown, or empty","payee":"who received the money as shown","vendor":"exact name from Known vendors if it clearly matches, else empty","account":"account id from Company accounts that paid (match bank/bKash/Nagad name or last digits), else empty","category":"category id that fits best (use the dollar category if the vendor is a dollar vendor)","title":"short Bangla description, e.g. Shopperty থেকে ডলার"}`;
+    const r = await fetchImpl("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": aiKey, "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({ model: aiModel, max_tokens: 600, messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: m[1], data: m[2] } }, { type: "text", text: prompt }] }] }),
+    });
+    if (!r.ok) { const t = await r.text().catch(() => ""); console.error("[MOAS] AI scan", r.status, t.slice(0, 300)); throw new HttpError(502, "ai_failed", "AI এখন ছবি পড়তে পারছে না"); }
+    const j = await r.json();
+    const text = ((j.content || []).find((c) => c.type === "text") || {}).text || "";
+    const jm = text.match(/\{[\s\S]*\}/);
+    let out = {};
+    try { out = JSON.parse(jm ? jm[0] : text); } catch { throw new HttpError(502, "ai_failed", "AI উত্তর বোঝা যায়নি"); }
+    const accIds = (cfg.accounts || []).map((a) => a.id), catIds = (cfg.categories || []).map((c) => c.id);
+    return {
+      isPayment: out.is_payment !== false,
+      date: isDate(out.date) ? out.date : "",
+      amount: Math.max(0, Math.round(Number(out.amount) * 100) / 100 || 0),
+      txnId: clip(out.txn_id, 80).trim(),
+      payee: clip(out.payee, 100).trim(),
+      vendor: clip(out.vendor, 100).trim(),
+      account: accIds.includes(out.account) ? out.account : "",
+      category: catIds.includes(out.category) ? out.category : "",
+      title: clip(out.title, 140).trim(),
+    };
   }
 
   /* ---------- state ---------- */
@@ -260,7 +315,7 @@ function createApi({ store, env = process.env, now = () => Date.now() }) {
     const all = await store.all("expenses");
     out.expenses = user.role === "approver" ? all : all.filter((e) => (user.team && e.team === user.team) || e.createdBy === user.id || (user.employeeId && e.submittedBy === user.employeeId));
     out.employees = (await store.all("employees")).map((e) => ({ id: e.id, name: e.name, team: e.team || "", role: e.role || "", active: e.active !== false }));
-    out.vendors = (await store.all("vendors")).map((v) => ({ id: v.id, name: v.name }));
+    out.vendors = (await store.all("vendors")).map((v) => ({ id: v.id, name: v.name, ...(Number(v.dollarRate) > 0 ? { dollarRate: Number(v.dollarRate) } : {}) }));
     out.cfg = publicCfg(cfg);
     return out;
   }
@@ -327,6 +382,8 @@ function createApi({ store, env = process.env, now = () => Date.now() }) {
     const user = await sessionUser(req.cookies);
     if (!user) throw new HttpError(401, "unauthorized", "আবার লগইন করুন");
 
+    if (path === "/api/ai/scan" && method === "POST") return { status: 200, body: { ok: true, scan: await aiScan(await getCfg(), body) } };
+    if (path === "/api/ai/status" && method === "GET") return { status: 200, body: { ok: true, enabled: !!aiKey } };
     if (path === "/api/auth/me" && method === "GET") return { status: 200, body: { user: publicUser(user) } };
     if (path === "/api/auth/password" && method === "POST") {
       if (user.env) throw new HttpError(400, "env_user", "CEO-এর পাসওয়ার্ড সার্ভারের env (ADMIN_PASSWORD_HASH) থেকে বদলাতে হয়");

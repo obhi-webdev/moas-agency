@@ -479,3 +479,38 @@ body[data-role="member"] #bellBtn,body[data-role="approver"] #bellBtn{display:no
   #dupRoot .ov{align-items:flex-end}
   .sub-fg{padding:10px}
 }
+/* v5: dollar quick, bulk screenshots, vendor rates */
+.dq-out{margin-top:8px;font-size:14px;min-height:20px}
+.dq-out b{font-size:18px;color:var(--orange)}
+.hero-acts{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.hero-cta2{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.18);color:#fff}
+.hero-cta2:hover{border-color:var(--orange);color:#fff;background:rgba(255,92,0,.18)}
+.dv-list{display:flex;flex-direction:column}
+.dv-row{display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--line-2)}
+.dv-row:last-child{border-bottom:0}
+.dv-rate{font-size:17px;color:var(--orange);white-space:nowrap}
+.dv-rate small{font-size:12px;color:var(--muted);font-weight:600;margin-left:2px}
+.bk-rows{display:flex;flex-direction:column;gap:10px}
+.bk-row{display:flex;gap:12px;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--surface)}
+.bk-row.done{opacity:.6;background:var(--green-50)}
+.bk-row.bad{border-color:color-mix(in srgb,var(--red) 50%,var(--line));background:var(--red-50)}
+.bk-thumb{flex:none;width:64px;height:88px;border-radius:8px;overflow:hidden;border:1px solid var(--line);background:var(--surface-2)}
+.bk-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.bk-f{flex:1;min-width:0}
+.bk-head{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.bk-head .btn{margin-left:auto}
+.bk-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.bk-grid .in{height:38px}
+.bk-amt{display:flex;align-items:center;gap:4px;border:1px solid var(--line);border-radius:9px;padding-left:10px;background:var(--surface)}
+.bk-amt span{font-weight:800;color:var(--orange)}
+.bk-amt .in{border:0;box-shadow:none!important;padding-left:2px;font-weight:700}
+@media (max-width:720px){
+  .hero-acts{justify-content:stretch;width:100%}.hero-acts .btn{flex:1 1 auto}
+  .bk-grid{grid-template-columns:1fr 1fr}
+  .bk-thumb{width:52px;height:72px}
+  .bk-grid .in{height:42px}
+}
+.hero-acts{position:relative;z-index:1}
+.hero-cta2{height:46px;padding:0 16px;font-size:14px}
+@media (max-width:720px){.hero-acts .hero-cta{width:100%}.hero-acts .hero-cta2{flex:1 1 40%}}
+@media (max-width:720px){.bk-amt{grid-column:1/-1}.bk-amt .in{font-size:18px}}

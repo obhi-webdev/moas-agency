@@ -57,6 +57,7 @@ function checkOrigin(req, res, next) {
 }
 app.use("/api", checkOrigin);
 app.use("/api/auth/login", limiter(15 * 60 * 1000, 25, "অনেকবার চেষ্টা হয়েছে — ১৫ মিনিট পর আবার চেষ্টা করুন"));
+app.use("/api/ai", limiter(10 * 60 * 1000, 150, "একসাথে অনেক স্ক্যান হয়েছে — কিছুক্ষণ পর আবার চেষ্টা করুন"));
 app.use("/api", limiter(60 * 1000, 600, "একটু ধীরে — কিছুক্ষণ পর আবার চেষ্টা করুন"));
 
 let apiPromise = null;

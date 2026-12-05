@@ -2439,7 +2439,7 @@ V.expenses = () => {
     ph(
       "খরচ",
       "প্রতিটি খরচ, ক্যাটাগরি, বিল ও রসিদ এক জায়গায়",
-      `<button class="btn" data-act="expXls">${I("xls")}Excel</button><button class="btn" data-act="expPdf">${I("down")}PDF</button><button class="btn pri" data-act="newExpense">${I("plus")}নতুন খরচ</button>`,
+      `<button class="btn" data-act="expXls">${I("xls")}Excel</button><button class="btn" data-act="expPdf">${I("down")}PDF</button><button class="btn" data-act="bulkScan">${I("cam")}স্ক্রিনশট আপলোড</button><button class="btn pri" data-act="newExpense">${I("plus")}নতুন খরচ</button>`,
     ) +
     `<div class="card">
     <div class="fbar">
@@ -8613,6 +8613,7 @@ function dupDialog(info, soft) {
 
 /* ---------- expense form (all roles) ---------- */
 function expenseForm(e, prefill) {
+  if (!e && prefill && prefill.category === "dollar" && !prefill._full) return dollarQuick({ amount: prefill.amount, date: prefill.date, vendor: prefill.vendor, account: prefill.account, txnId: prefill.txnId });
   const isNew = !e;
   const portal = ME.role !== "ceo";
   const r = e
@@ -8664,8 +8665,9 @@ function expenseForm(e, prefill) {
   </div>${r.approval === "rejected" && r.rejectReason ? `<p class="small up" style="margin:14px 0 0">বাতিলের কারণ: ${esc(r.rejectReason)} — ঠিক করে আবার জমা দিন।</p>` : ""}`,
     foot: `${!isNew && canEditRow(r) ? `<button class="btn dng" data-act="delExp" data-id="${r.id}" style="margin-right:auto">${I("trash")}মুছুন</button>` : ""}<button class="btn" data-act="closeModal">বাতিল</button><button class="btn pri" id="saveBtn" data-act="saveExp">${isNew ? (portal ? "জমা দিন" : "খরচ যোগ করুন") : portal ? "আবার জমা দিন" : "পরিবর্তন সেভ করুন"}</button>`,
   });
-  const upd = () => {
+  const upd = (ev) => {
     const c = fv("category"), a = fv("account");
+    if (ev && isNew && c === "dollar") return dollarQuick({ amount: fv("amount"), date: fv("date"), txnId: fv("txnId"), account: a, vendor: fv("vendor") });
     $("#dolBox").style.display = c === "dollar" ? "" : "none";
     $("#salBox").style.display = c === "salary" ? "" : "none";
     const need = needsTxn(c, a);
@@ -8833,7 +8835,7 @@ V.home = () => {
   const recent = [...mine].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).slice(0, 8);
   return `<div class="hero-card">
       <div><div class="hero-hi">${greet()}, ${esc(ME.name.split(" ")[0] || ME.name)}</div><div class="hero-sub"><span class="chip">${esc(teamN(ME.team))}</span><span class="chip">${ROLE_LABEL[ME.role]}</span><span>${fd(today())}</span></div></div>
-      <button class="btn pri hero-cta" data-act="newExpense">${I("plus")}নতুন খরচ জমা দিন</button>
+      <div class="hero-acts"><button class="btn pri hero-cta" data-act="newExpense">${I("plus")}নতুন খরচ জমা দিন</button><button class="btn hero-cta2" data-act="newDollar">${I("dollar")}ডলার কেনা</button><button class="btn hero-cta2" data-act="bulkScan">${I("cam")}স্ক্রিনশট আপলোড</button></div>
     </div>
     <div class="grid g4 mt">
       <div class="card kpi"><div class="l">${I("receipt")}আমার জমা — ${fm(monthNow())}</div><div class="v num">${fmt(sum(mm))}</div><div class="s">${mm.length}টি এন্ট্রি</div></div>
@@ -8859,7 +8861,7 @@ V.mine = () => {
   list = list.filter((e) => inRange(e.date, from, to) && (!f.status || (f.status === "wait" ? e.approval === "pending" : f.status === "rej" ? e.approval === "rejected" : countable(e))));
   list.sort((a, b) => (b.date + (b.createdAt || "")).localeCompare(a.date + (a.createdAt || "")));
   const valid = list.filter((e) => e.approval !== "rejected");
-  return ph("খরচের তালিকা", "আপনার জমা দেওয়া খরচ আর অনুমোদনের অবস্থা", `<button class="btn pri" data-act="newExpense">${I("plus")}নতুন খরচ</button>`) +
+  return ph("খরচের তালিকা", "আপনার জমা দেওয়া খরচ আর অনুমোদনের অবস্থা", `<button class="btn" data-act="bulkScan">${I("cam")}স্ক্রিনশট আপলোড</button><button class="btn" data-act="newDollar">${I("dollar")}ডলার কেনা</button><button class="btn pri" data-act="newExpense">${I("plus")}নতুন খরচ</button>`) +
     `<div class="card"><div class="fbar">
       <div class="seg"><button class="${f.scope === "me" ? "on" : ""}" data-act="pmScope" data-v="me">আমার</button><button class="${f.scope === "team" ? "on" : ""}" data-act="pmScope" data-v="team">পুরো টিম</button></div>
       <input type="month" class="in w" data-f="pm.month" value="${f.month}">
@@ -9086,6 +9088,311 @@ execPlan = async function (p, text, entry) {
   }
   return _execPlan(p, text, entry);
 };
+
+/* ================= Dollar quick (v5) ================= */
+const dVendors = () => S.vendors.filter((v) => Number(v.dollarRate) > 0).sort((a, b) => a.name.localeCompare(b.name));
+const dVendorBy = (name) => dVendors().find((v) => norm(v.name) === norm(name));
+const r2 = (n) => Math.round(n * 100) / 100;
+
+function dollarQuick(pre = {}) {
+  closeAi();
+  const portal = ME.role !== "ceo";
+  const dvs = dVendors();
+  const mineDol = S.expenses.filter((e) => e.category === "dollar" && (!portal || e.createdBy === ME.id || e.team === ME.team)).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))[0];
+  const accs = S.cfg.accounts || [];
+  const st = {
+    v: (dVendorBy(pre.vendor) || dVendorBy(mineDol?.vendor) || dvs[0] || {}).name || "",
+    acc: acc(pre.account) ? pre.account : acc(mineDol?.account) ? mineDol.account : (accs.find((a) => a.type !== "cash") || accs[0] || {}).id,
+  };
+  const teamEmps = S.employees.filter((x) => x.team === ME.team && x.active !== false);
+  const askWho = portal && !ME.empId && teamEmps.length;
+  MCTX = { kind: "dq", st };
+  modal({
+    title: "ডলার কেনা",
+    body: `${dvs.length ? `<div class="qa-l" style="margin-top:0">ভেন্ডর</div><div class="qa-row" id="dqV">${dvs.map((v) => `<button type="button" class="qa-c${v.name === st.v ? " on" : ""}" data-dqv="${escN(v.name)}">${escN(v.name)} <span class="num muted">৳${v.dollarRate}</span></button>`).join("")}</div>`
+      : `<div class="scan-hint" style="margin:0 0 6px">${I("alert")}<div>${portal ? "CEO এখনো ডলার ভেন্ডর ও রেট সেট করেননি — নিচে রেট লিখে দিন।" : "ডলার পেজে “ডলার ভেন্ডর ও রেট” সেট করে রাখলে টিমকে আর রেট লিখতে হবে না।"}</div></div>
+         <div class="fg" style="margin-bottom:4px">${F("ভেন্ডর", "dqvname", inp("dqvname", pre.vendor || mineDol?.vendor || "", 'placeholder="যেমন: Shopperty"'))}${F("রেট (৳ প্রতি $)", "dqrate", inp("dqrate", "", 'type="number" min="0" step="any" inputmode="decimal" placeholder="যেমন: 128"'))}</div>`}
+    <div class="qa-l">কত টাকা দিয়েছেন</div>
+    <div class="qa-amt"><span>৳</span><input id="dqAmt" name="dqamt" type="number" inputmode="decimal" min="0" step="any" placeholder="0" value="${pre.amount || ""}" aria-label="টাকা"></div>
+    <div class="dq-out" id="dqOut"></div>
+    <div class="qa-l">কোন অ্যাকাউন্ট থেকে পেমেন্ট</div><div class="qa-row" id="dqA">${accs.map((a) => `<button type="button" class="qa-c${a.id === st.acc ? " on" : ""}" data-dqa="${escN(a.id)}">${escN(a.name)}</button>`).join("")}</div>
+    <div class="qa-l">ট্রানজ্যাকশন আইডি (TrxID) <span class="rq" style="color:var(--orange)">*</span></div>
+    <input class="in" id="dqTxn" name="dqtxn" autocomplete="off" placeholder="ব্যাংক রেফ / বিকাশ TrxID" value="${esc(pre.txnId || "")}">
+    <div class="small muted" style="margin-top:4px">একই আইডি দিয়ে কেউ আগে তুলে থাকলে সাথে সাথে জানাবে।</div>
+    ${askWho ? `<div class="qa-l">কে কিনেছেন</div><select class="in" id="dqWho" name="dqwho">${opt("", "— বেছে নিন —", "")}${teamEmps.map((x) => opt(x.id, x.name, "")).join("")}</select>` : ""}
+    <div class="qa-l">তারিখ</div><input class="in" id="dqDate" name="dqdate" type="date" value="${esc(pre.date || today())}" style="max-width:200px">
+    <div class="gerr" id="dqErr" style="color:var(--red);font-size:13px;min-height:18px;margin-top:10px"></div>`,
+    foot: `<button class="btn" data-act="closeModal">বাতিল</button><button class="btn pri" id="dqGo">${I("check")}${portal ? "জমা দিন" : "সেভ করুন"}</button>`,
+  });
+  const rateNow = () => { const v = dVendorBy(st.v); return v ? Number(v.dollarRate) : Number($("#f_dqrate")?.value) || 0; };
+  const calc = () => {
+    const a = Number($("#dqAmt").value) || 0, rt = rateNow();
+    $("#dqOut").innerHTML = rt > 0 ? `= <b class="num">${usd(a > 0 ? r2(a / rt) : 0)}</b> <span class="muted">@ ৳${rt} প্রতি ডলার${st.v ? " · " + escN(st.v) : ""}</span>` : `<span class="muted">${dvs.length ? "ভেন্ডর বেছে নিন" : "রেট লিখুন"}</span>`;
+  };
+  $$("#modalRoot [data-dqv]").forEach((b) => (b.onclick = () => { st.v = b.dataset.dqv; $$("#modalRoot [data-dqv]").forEach((x) => x.classList.toggle("on", x === b)); calc(); $("#dqAmt").focus(); }));
+  $$("#modalRoot [data-dqa]").forEach((b) => (b.onclick = () => { st.acc = b.dataset.dqa; $$("#modalRoot [data-dqa]").forEach((x) => x.classList.toggle("on", x === b)); }));
+  $("#dqAmt").oninput = calc;
+  if ($("#f_dqrate")) $("#f_dqrate").oninput = calc;
+  calc();
+  setTimeout(() => (dvs.length ? $("#dqAmt") : $("#f_dqvname"))?.focus(), 60);
+  $("#dqGo").onclick = async (ev) => {
+    const err = (m, el) => { $("#dqErr").textContent = tr(m); el && el.focus(); };
+    const vendor = dvs.length ? st.v : ($("#f_dqvname").value || "").trim();
+    const rt = rateNow(), amount = Number($("#dqAmt").value), txn = ($("#dqTxn").value || "").trim();
+    const who = askWho ? $("#dqWho").value : portal ? ME.empId : meEmp();
+    if (!vendor) return err("ভেন্ডর বেছে নিন", $("#f_dqvname"));
+    if (!(rt > 0)) return err("রেট লিখুন", $("#f_dqrate"));
+    if (!(amount > 0)) return err("কত টাকা দিয়েছেন লিখুন", $("#dqAmt"));
+    if (!st.acc) return err("কোন অ্যাকাউন্ট থেকে পেমেন্ট, বেছে নিন");
+    if (txnKey(txn).length < 3) return err("ট্রানজ্যাকশন আইডি দিন", $("#dqTxn"));
+    if (askWho && !who) return err("কে কিনেছেন বেছে নিন", $("#dqWho"));
+    const u = r2(amount / rt);
+    const r = {
+      date: $("#dqDate").value || today(), title: `${vendor} থেকে ${usd(u)} ডলার`, amount: r2(amount),
+      category: pickCat("dollar"), team: portal ? ME.team : "", account: st.acc, status: "paid", vendor,
+      submittedBy: who || "", notes: "", txnId: txn, dollar: { usd: u, rate: rt }, source: "form",
+    };
+    if (ME.manager) { r.approval = "approved"; r.approvedAt = Date.now(); } else r.approval = "pending";
+    const b = ev.currentTarget;
+    busy(b, true);
+    try {
+      await Store.save("expenses", r);
+      ensureVendor(vendor);
+      closeModal();
+      toast(portal ? `${usd(u)} ডলার কেনা জমা হয়েছে — অনুমোদনের অপেক্ষায়` : `${usd(u)} ডলার কেনা সেভ হয়েছে`);
+      render();
+    } catch (e) {
+      busy(b, false);
+      if (e && e.message) $("#dqErr").textContent = e.message;
+    }
+  };
+}
+
+/* CEO: dollar vendors with fixed rate */
+function dollarVendorCard() {
+  if (ME.role !== "ceo") return "";
+  const dvs = dVendors();
+  return `<div class="card mt"><div class="card-h"><h3>ডলার ভেন্ডর ও রেট</h3><button class="btn sm pri" data-act="dvEdit">${I("plus")}ভেন্ডর যোগ</button></div>
+  <div class="card-b">${dvs.length ? `<div class="dv-list">${dvs.map((v) => `<div class="dv-row"><div class="av" style="border-radius:10px">${escN((v.name || "?")[0].toUpperCase())}</div><div style="flex:1;min-width:0"><b>${escN(v.name)}</b><div class="small muted">${v.rateAt ? "রেট বদলানো: " + fds(new Date(v.rateAt).toISOString().slice(0, 10)) : "টিম এই রেটেই ডলার হিসাব পাবে"}</div></div><b class="num dv-rate">৳${v.dollarRate}<small>/ $</small></b><button class="btn ic sm" data-act="dvEdit" data-id="${v.id}" aria-label="এডিট">${I("edit")}</button><button class="btn ic sm dng" data-act="dvDel" data-id="${v.id}" aria-label="সরান">${I("trash")}</button></div>`).join("")}</div>`
+    : `<p class="muted small" style="margin:0">ভেন্ডর আর রেট একবার সেট করে রাখুন (যেমন Shopperty ৳128)। এরপর টিম শুধু ভেন্ডর বাছবে আর টাকা লিখবে — কত ডলার, তা নিজে হিসাব হবে।</p>`}</div></div>`;
+}
+function dvEditForm(id) {
+  const v = S.vendors.find((x) => x.id === id) || {};
+  modal({
+    title: v.id ? "ডলার রেট বদলান" : "ডলার ভেন্ডর যোগ",
+    body: `<div class="fg">${F("ভেন্ডরের নাম", "dvname", inp("dvname", v.name || "", 'list="vendorList" placeholder="যেমন: Shopperty"') + `<datalist id="vendorList">${vendorNames().map((n) => `<option value="${esc(n)}">`).join("")}</datalist>`, { req: true })}${F("রেট (৳ প্রতি $)", "dvrate", inp("dvrate", v.dollarRate || "", 'type="number" min="0" step="any" inputmode="decimal" placeholder="যেমন: 128"'), { req: true, hint: "রেট বদলালে শুধু নতুন এন্ট্রিতে কাজ করবে" })}</div>`,
+    foot: `<button class="btn" data-act="closeModal">বাতিল</button><button class="btn pri" id="dvGo">সেভ করুন</button>`,
+  });
+  $("#dvGo").onclick = async (ev) => {
+    if (!need(["dvname", "dvrate"])) return;
+    const name = fv("dvname"), rate = Number(fv("dvrate"));
+    const base = v.id ? v : S.vendors.find((x) => norm(x.name) === norm(name)) || {};
+    const b = ev.currentTarget;
+    busy(b, true);
+    try {
+      await Store.save("vendors", { ...base, name, dollarRate: rate, rateAt: Date.now() });
+      closeModal();
+      toast(`${name} — ৳${rate} প্রতি ডলার সেট হয়েছে`);
+      render();
+    } catch { busy(b, false); }
+  };
+}
+const _vDollarBase = V.dollar;
+V.dollar = () => {
+  const html = _vDollarBase();
+  const i = html.indexOf('<div class="grid g4">');
+  return i < 0 ? html + dollarVendorCard() : html.slice(0, i) + dollarVendorCard().replace('class="card mt"', 'class="card" style="margin-bottom:16px"') + html.slice(i);
+};
+Object.assign(ACT, {
+  newDollar: (d) => dollarQuick(d || {}),
+  dvEdit: (d) => dvEditForm(d.id),
+  dvDel: (d) => {
+    const v = S.vendors.find((x) => x.id === d.id);
+    if (!v) return;
+    confirmBox("ডলার ভেন্ডর সরাবেন?", `${esc(v.name)} — টিম আর এই ভেন্ডর বাছতে পারবে না। আগের এন্ট্রি থাকবে।`, "সরান", async () => {
+      await Store.save("vendors", { ...v, dollarRate: 0 });
+      toast("সরানো হয়েছে");
+      render();
+    });
+  },
+});
+
+/* ================= Bulk screenshots → expenses (v5) ================= */
+let BULK = null;
+function bulkPick() {
+  closeAi();
+  let fi = $("#bulkIn");
+  if (!fi) {
+    fi = document.createElement("input");
+    Object.assign(fi, { type: "file", id: "bulkIn", accept: "image/*", multiple: true, hidden: true });
+    document.body.append(fi);
+    fi.onchange = () => { const fs = [...fi.files].filter((f) => f.type.startsWith("image/")).slice(0, 25); fi.value = ""; if (fs.length) bulkOpen(fs); };
+  }
+  fi.click();
+}
+const fileToUrl = (b) => new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(b); });
+
+async function bulkOpen(files) {
+  const portal = ME.role !== "ceo";
+  const teamEmps = S.employees.filter((x) => x.team === ME.team && x.active !== false);
+  BULK = { rows: files.map((f, i) => ({ k: i, file: f, st: "wait", thumb: URL.createObjectURL(f), amount: "", vendor: "", account: "", txnId: "", category: "", title: "", date: today(), msg: "" })), aiOff: false, askWho: portal && !ME.empId && teamEmps.length, teamEmps };
+  modal({
+    title: `স্ক্রিনশট থেকে খরচ (${files.length}টি)`,
+    wide: true,
+    body: `<div id="bkTop"></div><div id="bkRows" class="bk-rows"></div>`,
+    foot: `<span class="small muted" id="bkSum" style="margin-right:auto"></span><button class="btn" data-act="closeModal">বন্ধ</button><button class="btn pri" id="bkGo" disabled>${I("check")}সব জমা দিন</button>`,
+  });
+  const md = $("#modalRoot .md"); md && md.classList.add("wide");
+  bulkTop(); bulkDraw();
+  $("#bkGo").onclick = (ev) => bulkSubmit(ev.currentTarget);
+  // read 2 at a time
+  await pool(BULK.rows, 2, async (row) => {
+    if (!BULK) return;
+    row.st = "read"; bulkDrawRow(row);
+    try {
+      row.receipt = await uploadReceipt(row.file).catch(() => null);
+      if (!BULK.aiOff) {
+        const img = await fileToUrl(await compress(row.file, 1500, 0.82));
+        const res = await Store.request("/api/ai/scan", { method: "POST", body: JSON.stringify({ image: img }) });
+        const sc = res.scan || {};
+        const dv = sc.vendor ? (S.vendors.find((v) => norm(v.name) === norm(sc.vendor)) || null) : null;
+        Object.assign(row, {
+          amount: sc.amount || "", txnId: sc.txnId || "", date: sc.date || today(),
+          vendor: dv ? dv.name : sc.vendor || sc.payee || "", account: sc.account || "",
+          category: dv && Number(dv.dollarRate) > 0 ? pickCat("dollar") : sc.category || "",
+          title: sc.title || "", msg: sc.isPayment === false ? "পেমেন্টের স্ক্রিনশট মনে হচ্ছে না — দেখে নিন" : "",
+        });
+      }
+      row.st = "ready";
+    } catch (e) {
+      if (e && e.code === "ai_off") { BULK.aiOff = true; bulkTop(); }
+      else row.msg = (e && e.message) || "পড়া যায়নি — নিজে লিখুন";
+      row.st = "ready";
+    }
+    bulkFill(row);
+  });
+}
+function bulkTop() {
+  if (!BULK) return;
+  $("#bkTop").innerHTML = `${BULK.aiOff ? `<div class="scan-hint" style="margin:0 0 12px">${I("alert")}<div>AI স্ক্যান চালু নেই (সার্ভারে <b>ANTHROPIC_API_KEY</b> সেট করা নেই) — প্রতিটির টাকা, ভেন্ডর আর TrxID নিজে লিখে দিন। রসিদের ছবি সাথে থাকবে।</div></div>` : `<p class="small muted" style="margin:0 0 12px">AI প্রতিটি স্ক্রিনশট থেকে টাকা, ভেন্ডর, ব্যাংক আর TrxID পড়ে নিচ্ছে — একবার চোখ বুলিয়ে “সব জমা দিন” চাপুন।</p>`}
+  ${BULK.askWho ? `<div class="fl" style="max-width:320px;margin-bottom:12px"><label>কে খরচ করেছেন (সবগুলোর জন্য) <span class="rq">*</span></label><select class="in" id="bkWho">${opt("", "— বেছে নিন —", BULK.who || "")}${BULK.teamEmps.map((x) => opt(x.id, x.name, BULK.who || "")).join("")}</select></div>` : ""}`;
+  const w = $("#bkWho"); if (w) w.onchange = () => (BULK.who = w.value);
+}
+function bulkRowHtml(r) {
+  const st = { wait: `<span class="st wait">অপেক্ষায়</span>`, read: `<span class="st wait"><span class="typing"><i></i><i></i><i></i></span> পড়ছে</span>`, ready: r.msg ? `<span class="st due">দেখে নিন</span>` : `<span class="st paid">তৈরি</span>`, saved: `<span class="st paid">${I("check")} জমা হয়েছে</span>`, dup: `<span class="st rej">ডুপ্লিকেট</span>`, err: `<span class="st rej">জমা হয়নি</span>` }[r.st];
+  const lock = r.st === "saved" ? "disabled" : "";
+  const dis = r.st === "wait" || r.st === "read" ? "disabled" : lock;
+  const vs = vendorNames();
+  return `<div class="bk-row${r.st === "saved" ? " done" : ""}${r.st === "dup" || r.st === "err" ? " bad" : ""}" data-k="${r.k}">
+    <a class="bk-thumb" href="${r.thumb}" target="_blank" rel="noopener"><img src="${r.thumb}" alt=""></a>
+    <div class="bk-f">
+      <div class="bk-head">${st}<span class="small muted" data-bk="usdOut"></span><button class="btn ic sm" data-bkdel="${r.k}" ${r.st === "saved" ? "hidden" : ""} aria-label="সরান">${I("x")}</button></div>
+      <div class="bk-grid">
+        <label class="bk-amt"><span>৳</span><input class="in num" data-bk="amount" type="number" inputmode="decimal" min="0" step="any" placeholder="টাকা" value="${esc(r.amount)}" ${dis}></label>
+        <input class="in" data-bk="vendor" list="bkVend" placeholder="ভেন্ডর / কাকে" value="${esc(r.vendor)}" ${dis}>
+        <select class="in" data-bk="account" ${dis}>${opt("", "— কোন অ্যাকাউন্ট —", r.account)}${(S.cfg.accounts || []).map((a) => opt(a.id, a.name, r.account)).join("")}</select>
+        <input class="in num" data-bk="txnId" placeholder="TrxID" autocomplete="off" value="${esc(r.txnId)}" ${dis}>
+        <select class="in" data-bk="category" ${dis}>${opt("", "— ক্যাটাগরি —", r.category)}${catOpts(r.category)}</select>
+        <input class="in" data-bk="date" type="date" value="${esc(r.date)}" ${dis}>
+      </div>
+      ${r.msg ? `<div class="small ${r.st === "dup" || r.st === "err" ? "up" : "muted"}" style="margin-top:6px">${esc(r.msg)}</div>` : ""}
+    </div></div>${r.k === 0 ? `<datalist id="bkVend">${vs.map((v) => `<option value="${esc(v)}">`).join("")}</datalist>` : ""}`;
+}
+function bulkDraw() {
+  if (!BULK) return;
+  $("#bkRows").innerHTML = BULK.rows.map(bulkRowHtml).join("") + (BULK.rows.some((r) => r.k === 0) ? "" : `<datalist id="bkVend">${vendorNames().map((v) => `<option value="${esc(v)}">`).join("")}</datalist>`);
+  BULK.rows.forEach(bulkWire);
+  bulkSum();
+}
+function bulkDrawRow(r) {
+  const el = $(`#bkRows [data-k="${r.k}"]`);
+  if (!el) return bulkDraw();
+  const tmp = document.createElement("div");
+  tmp.innerHTML = bulkRowHtml(r);
+  el.replaceWith(tmp.querySelector(".bk-row"));
+  bulkWire(r); bulkSum();
+}
+function bulkFill(r) { bulkCheck(r); bulkDrawRow(r); }
+function bulkWire(r) {
+  const el = $(`#bkRows [data-k="${r.k}"]`);
+  if (!el) return;
+  el.querySelectorAll("[data-bk]").forEach((x) => {
+    if (x.tagName === "SPAN") return;
+    const h = () => {
+      r[x.dataset.bk] = x.value;
+      if (x.dataset.bk === "vendor") { const dv = dVendorBy(x.value); if (dv) { r.category = pickCat("dollar"); const c = el.querySelector('[data-bk="category"]'); if (c) c.value = r.category; } }
+      if (r.st === "dup" || r.st === "err") { r.st = "ready"; r.msg = ""; }
+      bulkCheck(r); bulkUsd(r, el); bulkSum();
+    };
+    x.oninput = h; x.onchange = h;
+  });
+  const d = el.querySelector("[data-bkdel]");
+  if (d) d.onclick = () => { BULK.rows = BULK.rows.filter((y) => y !== r); el.remove(); bulkSum(); };
+  bulkUsd(r, el);
+}
+function bulkUsd(r, el) {
+  const o = el.querySelector('[data-bk="usdOut"]'); if (!o) return;
+  const dv = dVendorBy(r.vendor), a = Number(r.amount);
+  o.innerHTML = dv && a > 0 ? `= <b class="num">${usd(r2(a / Number(dv.dollarRate)))}</b> @ ৳${dv.dollarRate}` : "";
+}
+function bulkCheck(r) {
+  if (r.st !== "ready") return;
+  const k = txnKey(r.txnId);
+  if (k.length < 3) return;
+  const old = S.expenses.find((e) => e.approval !== "rejected" && txnKey(e.txnId) === k);
+  const twin = BULK.rows.find((x) => x !== r && x.st !== "saved" && txnKey(x.txnId) === k && x.k < r.k);
+  if (old) r.msg = `এই TrxID আগেই তোলা হয়েছে — ${subN(old)}, ${teamN(old.team)}, ${fmt(old.amount)} (${fds(old.date)})`;
+  else if (twin) r.msg = "এই তালিকায় একই TrxID দুবার আছে";
+  else if (/TrxID/.test(r.msg || "")) r.msg = "";
+}
+function bulkSum() {
+  if (!BULK) return;
+  const live = BULK.rows.filter((r) => r.st !== "saved");
+  const busyN = BULK.rows.filter((r) => r.st === "wait" || r.st === "read").length;
+  const tot = live.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+  const saved = BULK.rows.filter((r) => r.st === "saved").length;
+  $("#bkSum") && ($("#bkSum").innerHTML = `${busyN ? `পড়ছে… ${BULK.rows.length - busyN}/${BULK.rows.length}` : `${live.length}টি, মোট <b class="num">${fmt(tot)}</b>`}${saved ? ` · ${saved}টি জমা হয়েছে` : ""}`);
+  const g = $("#bkGo"); if (g) g.disabled = !!busyN || !live.length;
+}
+async function bulkSubmit(btn) {
+  const portal = ME.role !== "ceo";
+  if (BULK.askWho && !BULK.who) { toast("কে খরচ করেছেন বেছে নিন", "err"); $("#bkWho")?.focus(); return; }
+  const live = BULK.rows.filter((r) => r.st !== "saved");
+  let bad = 0;
+  for (const r of live) {
+    const miss = !(Number(r.amount) > 0) ? "টাকার পরিমাণ দিন" : !r.account ? "কোন অ্যাকাউন্ট থেকে, বেছে নিন" : !r.category ? "ক্যাটাগরি বেছে নিন" : !r.vendor.trim() ? "ভেন্ডর / কাকে দেওয়া, লিখুন" : (portal && needsTxn(r.category, r.account) && txnKey(r.txnId).length < 3) ? "TrxID দিন" : (r.category === "dollar" && dVendors().length && !dVendorBy(r.vendor)) ? "ডলার ভেন্ডর তালিকা থেকে নাম দিন" : "";
+    if (miss) { r.st = "err"; r.msg = miss; bad++; bulkDrawRow(r); }
+  }
+  if (bad) return toast(`${bad}টিতে তথ্য বাকি — লাল চিহ্নিত ঘর ঠিক করুন`, "err");
+  busy(btn, true);
+  let ok = 0;
+  for (const r of live) {
+    const vendor = r.vendor.trim(), dv = dVendorBy(vendor), amount = r2(Number(r.amount));
+    const rec = {
+      date: r.date || today(), title: r.title || (dv ? `${dv.name} থেকে ${usd(r2(amount / Number(dv.dollarRate)))} ডলার` : vendor), amount,
+      category: r.category, team: portal ? ME.team : "", account: r.account, status: "paid", vendor: dv ? dv.name : vendor,
+      submittedBy: BULK.askWho ? BULK.who : portal ? ME.empId || "" : meEmp(), notes: "স্ক্রিনশট থেকে", txnId: r.txnId.trim(), source: "ai",
+      ...(r.receipt || {}),
+    };
+    if (r.category === "dollar" && dv) rec.dollar = { usd: r2(amount / Number(dv.dollarRate)), rate: Number(dv.dollarRate) };
+    if (ME.manager) { rec.approval = "approved"; rec.approvedAt = Date.now(); } else rec.approval = "pending";
+    try {
+      await Store.save("expenses", rec, { silent: true });
+      ensureVendor(rec.vendor);
+      r.st = "saved"; r.msg = ""; ok++;
+    } catch (e) {
+      if (e && e.code === "duplicate" && e.info && e.info.match) { const m = e.info.match; r.st = "dup"; r.msg = `আগে তুলেছে: ${m.by}, ${m.team} — ${fmt(m.amount)} (${m.date})`; }
+      else { r.st = "err"; r.msg = (e && e.message) || "জমা হয়নি"; }
+    }
+    bulkDrawRow(r);
+  }
+  busy(btn, false);
+  render();
+  const left = BULK.rows.filter((r) => r.st !== "saved").length;
+  toast(left ? `${ok}টি জমা হয়েছে, ${left}টি বাকি — লাল চিহ্নিতগুলো দেখুন` : `${ok}টি খরচ জমা হয়েছে${portal ? " — অনুমোদনের অপেক্ষায়" : ""}`, left ? "err" : "");
+  if (!left) setTimeout(() => { closeModal(); BULK = null; }, 900);
+}
+Object.assign(ACT, { bulkScan: () => bulkPick() });
 
 /* ================= events & init ================= */
 document.addEventListener("click", (ev) => {
